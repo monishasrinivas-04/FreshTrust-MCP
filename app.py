@@ -1072,15 +1072,15 @@ async def email_approval_decision(token: str, request: Request):
         title = "Access approved"
         message = "Access approved. Return to FreshTrust-MCP and click Analyze repository to start retrieval and answer generation."
     else:
-    title = "Access Declined"
-    message = (
+        title = "Access Declined"
+        message = (
         "The repository owner or administrator has declined access "
         "to this private repository. No repository files were retrieved, "
         "and no analysis or answer generation was performed. "
         "You may close this page."
-    )
+              )
 
-    return HTMLResponse(_approval_html(title, message))
+        return HTMLResponse(_approval_html(title, message))
 
 
 app = gr.mount_gradio_app(app, demo, path="/")
