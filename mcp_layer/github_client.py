@@ -34,8 +34,8 @@ from security.authorization import (
 log = logging.getLogger(__name__)
 
 DEFAULT_CANDIDATE_PATHS = (
-    "README.md", "pyproject.toml", "requirements.txt", "package.json",
-    "main.py", "app.py", "src/main.py",
+    "README.md", "pyproject.toml", "requirements.txt", "Pipfile.lock",
+    "poetry.lock", "package.json", "main.py", "app.py", "src/main.py",
 )
 SUPPORTED_SUFFIXES = {
     ".py", ".md", ".txt", ".rst", ".toml", ".yaml", ".yml", ".json",
@@ -369,7 +369,7 @@ def _extract_paths(text: str) -> List[str]:
         walk(json.loads(text))
     except (json.JSONDecodeError, TypeError):
         pass
-    pattern = r'(?<![\w.-])(?:[\w.-]+/)*[\w.-]+\.(?:py|md|txt|rst|toml|yaml|yml|json|js|jsx|ts|tsx|sql|sh|java|c|cpp|h|ipynb|html|css)'
+    pattern = r'(?<![\w.-])(?:[\w.-]+/)*[\w.-]+\.(?:py|md|txt|rst|toml|yaml|yml|json|js|jsx|ts|tsx|sql|sh|java|c|cpp|h|ipynb|html|css|lock)'
     found.extend(re.findall(pattern, text or "", flags=re.IGNORECASE))
     output, seen = [], set()
     for path in found:
@@ -381,7 +381,8 @@ def _extract_paths(text: str) -> List[str]:
         if any(part.lower() in IGNORED_PARTS for part in path.split("/")):
             continue
         suffix = "." + path.rsplit(".", 1)[-1].lower()
-        if suffix in SUPPORTED_SUFFIXES and path not in seen:
+        manifest_name = path.rsplit("/", 1)[-1].lower()
+        if (suffix in SUPPORTED_SUFFIXES or manifest_name in {"pipfile.lock", "poetry.lock"}) and path not in seen:
             seen.add(path)
             output.append(path)
     return output
@@ -946,7 +947,8 @@ def _retrieve_public_sync(owner: str, repo: str, question: str, max_files: int):
         if any(part.lower() in IGNORED_PARTS for part in path.split("/")):
             continue
         suffix = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        if suffix in SUPPORTED_SUFFIXES:
+        manifest_name = path.rsplit("/", 1)[-1].lower()
+        if suffix in SUPPORTED_SUFFIXES or manifest_name in {"pipfile.lock", "poetry.lock"}:
             candidates.append(path)
 
     if not candidates:
@@ -956,7 +958,7 @@ def _retrieve_public_sync(owner: str, repo: str, question: str, max_files: int):
     for path in candidates:
         lower = path.lower()
         score = sum(1 for term in question_terms if term in lower)
-        if lower in {"readme.md", "pyproject.toml", "requirements.txt", "package.json"}:
+        if lower in {"readme.md", "pyproject.toml", "requirements.txt", "pipfile.lock", "poetry.lock", "package.json"}:
             score += 5
         elif lower.endswith(("/readme.md", "/main.py", "/app.py")):
             score += 3

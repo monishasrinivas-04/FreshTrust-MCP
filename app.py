@@ -22,6 +22,7 @@ from urllib.parse import parse_qs
 import uvicorn
 
 from agents.orchestrator import run_query
+from agents.dependency_scan import run_dependency_scan
 from evaluation.metrics import (
     calculate_run_metrics,
     record_execution,
@@ -500,6 +501,160 @@ def ask(
 
 
 # --------------------------------------------------
+# 6A. OSV DEPENDENCY VULNERABILITY SCAN
+# --------------------------------------------------
+
+OSV_SCAN_APPROVAL_QUESTION = (
+    "Approve read-only dependency manifest retrieval and transmission of "
+    "dependency package names and exact versions to OSV for vulnerability lookup."
+)
+
+
+def invalidate_osv_approval():
+    return None, "OSV scan approval invalidated because the request details changed."
+
+
+def _osv_fixed_versions(advisory):
+    fixed = set()
+    for affected in advisory.get("affected", []) or []:
+        for version_range in affected.get("ranges", []) or []:
+            for event in version_range.get("events", []) or []:
+                if event.get("fixed"):
+                    fixed.add(str(event["fixed"]))
+    return sorted(fixed)
+
+
+def _format_osv_report(result):
+    scan = result["scan"]
+    findings = scan.get("findings", [])
+    checked = scan.get("checked", 0)
+    vulnerable_packages = {
+        (item["ecosystem"], item["package"], item["version"])
+        for item in findings
+    }
+    no_match = max(0, checked - len(vulnerable_packages))
+
+    lines = [
+        "## OSV dependency vulnerability report",
+        f"**Repository:** `{result['repository']}`",
+        "",
+        f"- **Manifests retrieved:** {len(result['manifests'])}",
+        f"- **Exact package versions checked:** {checked}",
+        f"- **Packages with OSV findings:** {len(vulnerable_packages)}",
+        f"- **Packages with no matching OSV finding:** {no_match}",
+        f"- **Vulnerability records:** {len(findings)}",
+        "",
+        "### Dependency manifests",
+    ]
+    lines.extend(f"- `{path}`" for path in result["manifests"])
+
+    if findings:
+        lines.extend(["", "### Vulnerabilities"])
+        seen = set()
+        for item in findings:
+            advisory = item.get("advisory", {})
+            vulnerability_id = advisory.get("id") or "Unknown ID"
+            key = (item["ecosystem"], item["package"], item["version"], vulnerability_id)
+            if key in seen:
+                continue
+            seen.add(key)
+            summary = (advisory.get("summary") or "No summary supplied by OSV.").replace("\n", " ")
+            lines.extend([
+                f"#### {vulnerability_id} — `{item['package']}=={item['version']}`",
+                f"- **Ecosystem:** {item['ecosystem']}",
+                f"- **Summary:** {summary[:500]}",
+            ])
+            fixed = _osv_fixed_versions(advisory)
+            if fixed:
+                lines.append(f"- **Fixed version(s) reported:** {', '.join(f'`{v}`' for v in fixed)}")
+            references = [
+                ref.get("url") for ref in advisory.get("references", []) or []
+                if isinstance(ref, dict) and ref.get("url")
+            ]
+            if references:
+                lines.append(f"- **References:** [OSV advisory]({references[0]})")
+            elif advisory.get("details_unavailable"):
+                lines.append("- **Advisory details:** OSV returned the ID, but full details could not be retrieved.")
+
+    if result["skipped"]:
+        lines.extend(["", "### Dependencies not checked"])
+        for item in result["skipped"][:40]:
+            location = f" ({item['manifest']})" if item.get("manifest") else ""
+            lines.append(f"- `{item.get('dependency', 'unknown')}`{location}: {item['reason']}")
+        if len(result["skipped"]) > 40:
+            lines.append(f"- ...and {len(result['skipped']) - 40} more skipped entries.")
+
+    lines.extend([
+        "",
+        "> A package with no matching OSV record is not guaranteed to be secure. "
+        "This report reflects the OSV data returned at scan time and only covers "
+        "exact dependency versions parsed from the supported manifests.",
+    ])
+    return "\n".join(lines)
+
+
+def scan_repository_dependencies(
+    public_repo_url,
+    visibility,
+    github_token,
+    private_repository,
+    external_data_consent,
+    private_approval,
+):
+    if not external_data_consent:
+        return "Confirm the OSV data-sharing notice before starting the scan.", "Consent required"
+
+    if visibility == "Private":
+        selected = (private_repository or "").strip()
+        if not selected or "/" not in selected:
+            return "Select a private repository first.", "Repository selection required"
+        valid_request = (
+            isinstance(private_approval, dict)
+            and private_approval.get("request_id")
+            and private_approval.get("repository") == selected
+            and private_approval.get("question") == OSV_SCAN_APPROVAL_QUESTION
+            and hmac.compare_digest(
+                private_approval.get("token_fingerprint", ""),
+                _token_fingerprint(github_token),
+            )
+        )
+        if not valid_request or not consume_approved_request(
+            private_approval.get("request_id", "") if isinstance(private_approval, dict) else "",
+            selected,
+            OSV_SCAN_APPROVAL_QUESTION,
+            _token_fingerprint(github_token),
+        ):
+            return (
+                "Request owner/admin email approval for this OSV scan first. "
+                "The approval explicitly describes sending dependency names and versions to OSV.",
+                "Email approval required",
+            )
+        repo_url = f"https://github.com/{selected}"
+        token_value = (github_token or "").strip()
+    else:
+        repo_url = (public_repo_url or "").strip()
+        token_value = ""
+        if not repo_url:
+            return "Enter a public GitHub repository URL.", "Repository URL required"
+
+    try:
+        result = run_dependency_scan(
+            repo_url=repo_url,
+            visibility=visibility,
+            github_token=token_value,
+        )
+        return _format_osv_report(result), "OSV scan completed"
+    except Exception as exc:
+        details = "\n".join(describe_error(exc))
+        logger.error("OSV dependency scan failed:\n%s", details)
+        return (
+            "## OSV dependency scan failed\n\n"
+            "The scan did not complete. Check the application terminal for diagnostic details.",
+            "OSV scan failed",
+        )
+
+
+# --------------------------------------------------
 # 7. HUMAN EVALUATION
 # --------------------------------------------------
 
@@ -650,6 +805,26 @@ with gr.Blocks(
     status = gr.Markdown("Ready")
     answer = gr.Markdown(label="Answer")
     metrics_summary = gr.Markdown("Run an analysis to display evaluation metrics, freshness, and latency.")
+
+    with gr.Accordion("Dependency vulnerability scan (OSV)", open=False):
+        gr.Markdown(
+            "Scan supported Python dependency manifests against the OSV vulnerability database. "
+            "Only dependency package names, ecosystems, and exact versions are sent to OSV; "
+            "repository source code and GitHub credentials are not sent."
+        )
+        osv_external_data_consent = gr.Checkbox(
+            label="I consent to sending dependency package names and exact versions to OSV for vulnerability lookup.",
+            value=False,
+        )
+        osv_private_approval = gr.State(value=None)
+        osv_approval_status = gr.Markdown()
+        osv_approval_button = gr.Button(
+            "Request owner/admin approval for private OSV scan",
+            visible=False,
+        )
+        osv_scan_button = gr.Button("Scan dependencies with OSV")
+        osv_scan_status = gr.Markdown("No dependency scan has been run.")
+        osv_report = gr.Markdown()
 
     with gr.Accordion("Source provenance", open=True):
         provenance = gr.Dataframe(
@@ -806,6 +981,52 @@ with gr.Blocks(
         outputs=[approved_private_context, consent_notice],
     )
 
+    visibility.change(
+        fn=lambda mode: gr.update(visible=(mode == "Private")),
+        inputs=[visibility],
+        outputs=[osv_approval_button],
+    )
+
+    visibility.change(
+        fn=invalidate_osv_approval,
+        inputs=[],
+        outputs=[osv_private_approval, osv_approval_status],
+    )
+
+    osv_approval_button.click(
+        fn=lambda github_pat, selected_repo: request_private_email_approval(
+            github_pat, selected_repo, OSV_SCAN_APPROVAL_QUESTION
+        ),
+        inputs=[token, private_repo],
+        outputs=[osv_private_approval, osv_approval_status],
+    )
+
+    for component in (token, private_repo):
+        component.change(
+            fn=invalidate_osv_approval,
+            inputs=[],
+            outputs=[osv_private_approval, osv_approval_status],
+        )
+
+    clear.click(
+        fn=invalidate_osv_approval,
+        inputs=[],
+        outputs=[osv_private_approval, osv_approval_status],
+    )
+
+    osv_scan_button.click(
+        fn=scan_repository_dependencies,
+        inputs=[
+            repo,
+            visibility,
+            token,
+            private_repo,
+            osv_external_data_consent,
+            osv_private_approval,
+        ],
+        outputs=[osv_report, osv_scan_status],
+    )
+
     submit.click(
         fn=ask,
         inputs=inputs,
@@ -851,8 +1072,14 @@ async def email_approval_decision(token: str, request: Request):
         title = "Access approved"
         message = "Access approved. Return to FreshTrust-MCP and click Analyze repository to start retrieval and answer generation."
     else:
-        title = "Access rejected"
-        message = "Access rejected. No private repository retrieval or answer generation will occur."
+    title = "Access Declined"
+    message = (
+        "The repository owner or administrator has declined access "
+        "to this private repository. No repository files were retrieved, "
+        "and no analysis or answer generation was performed. "
+        "You may close this page."
+    )
+
     return HTMLResponse(_approval_html(title, message))
 
 
