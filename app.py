@@ -313,6 +313,7 @@ def ask(
             return (
                 "Enter your PAT, discover repositories, and select a private repository.",
                 [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Repository selection required", None,
+                gr.update(visible=False),
             )
         repo_key = f"https://github.com/{selected}"
     else:
@@ -321,18 +322,21 @@ def ask(
             return (
                 "Please enter a public GitHub repository URL.",
                 [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Not run", private_approval,
+                gr.update(visible=False),
             )
 
     if not question or not question.strip():
         return (
             "Please enter a question about the repository.",
             [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Not run", private_approval,
+            gr.update(visible=False),
         )
 
     if visibility == "Private" and not (github_token and github_token.strip()):
         return (
             "A GitHub Personal Access Token is required for private repositories.",
             [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Authentication required", None,
+            gr.update(visible=False),
         )
 
     if visibility == "Private":
@@ -354,6 +358,7 @@ def ask(
                 "Email approval is still required, has expired, or does not match this request. Check your email and approve the exact repository request before analyzing.",
                 [], [], [], [], "Metrics will appear after a successful analysis.",
                 _history_rows(), "Email approval required", None,
+                gr.update(visible=False),
             )
 
     try:
@@ -471,6 +476,7 @@ def ask(
             _history_rows(),
             status,
             None,
+            gr.update(visible=True),
         )
 
     except Exception as exc:
@@ -497,6 +503,7 @@ def ask(
         return (
             error_message,
             [], [], [], [], "Metrics unavailable because this analysis failed.", _history_rows(), "Failed", None,
+            gr.update(visible=False),
         )
 
 
@@ -802,9 +809,10 @@ with gr.Blocks(
         submit = gr.Button("Analyze repository", variant="primary")
         clear = gr.ClearButton([repo, token, private_repo, question])
 
+
     status = gr.Markdown("Ready")
     answer = gr.Markdown(label="Answer")
-    metrics_summary = gr.Markdown("Run an analysis to display evaluation metrics, freshness, and latency.")
+
 
     with gr.Accordion("Dependency vulnerability scan (OSV)", open=False):
         gr.Markdown(
@@ -826,95 +834,108 @@ with gr.Blocks(
         osv_scan_status = gr.Markdown("No dependency scan has been run.")
         osv_report = gr.Markdown()
 
-    with gr.Accordion("Source provenance", open=True):
-        provenance = gr.Dataframe(
-            headers=[
-                "File",
-                "Lines",
-                "Similarity",
-                "Commit SHA",
-                "Source URL",
-            ],
-            interactive=False,
-        )
+    with gr.Column(visible=False) as evaluation_panel:
 
-    with gr.Accordion("Freshness details", open=True):
-        freshness = gr.Dataframe(
-            headers=[
-                "File",
-                "Age (hours)",
-                "Freshness score",
-                "Status",
-                "Commit SHA",
-            ],
-            interactive=False,
-        )
+        metrics_summary = gr.Markdown(
+        "Run an analysis to display evaluation metrics, freshness, and latency."
+        )    
 
-        gr.Markdown(
-            "**Interpretation:** Age in hours and the freshness score describe "
-            "source commit recency. They do not measure retrieval accuracy."
-        )
+        with gr.Accordion("Source provenance", open=True):
+            provenance = gr.Dataframe(
+                headers=[
+                    "File",
+                    "Lines",
+                    "Similarity",
+                    "Commit SHA",
+                    "Source URL",
+                ],
+                interactive=False,
+            )
 
-    with gr.Accordion("Latency details", open=True):
-        latency = gr.Dataframe(
-            headers=["Stage", "Seconds"],
-            interactive=False,
-        )
+        with gr.Accordion("Freshness details", open=True):
+            freshness = gr.Dataframe(
+                headers=[
+                    "File",
+                    "Age (hours)",
+                    "Freshness score",
+                    "Status",
+                    "Commit SHA",
+                ],
+                interactive=False,
+            )
 
-    with gr.Accordion("Detailed evaluation metrics", open=True):
-        evaluation = gr.Dataframe(
-            headers=["Dimension", "Metric", "Measured value"],
-            interactive=False,
-        )
+            gr.Markdown(
+                "**Interpretation:** Age in hours and the freshness score describe "
+                "source commit recency. They do not measure retrieval accuracy."
+            )
 
-        gr.Markdown(
-            "**Metric interpretation:** Precision@5, Recall@5 and MRR require "
-            "expected relevant-file labels. Similarity is a ranking proxy, not "
-            "retrieval accuracy. Citation provenance checks validate source/line "
-            "references, but do not replace human answer-quality assessment."
-        )
+        with gr.Accordion("Latency details", open=True):
+            latency = gr.Dataframe(
+                headers=["Stage", "Seconds"],
+                interactive=False,
+            )
 
-    with gr.Accordion("Historical reliability and latency", open=False):
-        history = gr.Dataframe(
-            headers=["Metric", "Value"],
-            value=_history_rows(),
-            interactive=False,
-        )
+        with gr.Accordion("Detailed evaluation metrics", open=True):
+            evaluation = gr.Dataframe(
+                headers=["Dimension", "Metric", "Measured value"],
+                interactive=False,
+            )
 
-    with gr.Accordion("Human response-quality review", open=False):
-        quality_rating = gr.Slider(
-            minimum=1,
-            maximum=5,
-            step=1,
-            value=3,
-            label="Answer quality rating (1 = poor, 5 = excellent)",
-        )
+            gr.Markdown(
+                "**Metric interpretation:** Precision@5, Recall@5 and MRR require "
+                "expected relevant-file labels. Similarity is a ranking proxy, not "
+                "retrieval accuracy. Citation provenance checks validate source/line "
+                "references, but do not replace human answer-quality assessment."
+            )
 
-        grounded = gr.Checkbox(
-            label="The answer's factual claims are supported by its cited evidence",
-            value=False,
-        )
+        with gr.Accordion("Historical reliability and latency", open=False):
+            history = gr.Dataframe(
+                headers=["Metric", "Value"],
+                value=_history_rows(),
+                interactive=False,
+            )
 
-        complete = gr.Checkbox(
-            label="The answer sufficiently addresses the question",
-            value=False,
-        )
+        with gr.Accordion("Human response-quality review", open=False):
+            quality_rating = gr.Slider(
+                minimum=1,
+                maximum=5,
+                step=1,
+                value=3,
+                label="Answer quality rating (1 = poor, 5 = excellent)",
+            )
 
-        save_review_button = gr.Button("Save human evaluation")
-        review_status = gr.Markdown()
+            grounded = gr.Checkbox(
+                label="The answer's factual claims are supported by its cited evidence",
+                value=False,
+            )
 
-        save_review_button.click(
-            fn=save_review,
-            inputs=[
-                repo,
-                visibility,
-                private_repo,
-                quality_rating,
-                grounded,
-                complete,
-            ],
-            outputs=[review_status, history],
-        )
+            complete = gr.Checkbox(
+                label="The answer sufficiently addresses the question",
+                value=False,
+            )
+
+            save_review_button = gr.Button("Save human evaluation")
+            review_status = gr.Markdown()
+
+            save_review_button.click(
+                fn=save_review,
+                inputs=[
+                    repo,
+                    visibility,
+                    private_repo,
+                    quality_rating,
+                    grounded,
+                    complete,
+                ],
+                outputs=[review_status, history],
+            )
+
+    clear.click(
+        fn=lambda: gr.update(visible=False),
+        inputs=[],
+        outputs=[evaluation_panel],
+    )
+
 
     inputs = [
         repo,
@@ -927,15 +948,16 @@ with gr.Blocks(
     ]
 
     outputs = [
-        answer,
-        provenance,
-        freshness,
-        latency,
-        evaluation,
-        metrics_summary,
-        history,
-        status,
-        approved_private_context,
+    answer,
+    provenance,
+    freshness,
+    latency,
+    evaluation,
+    metrics_summary,
+    history,
+    status,
+    approved_private_context,
+    evaluation_panel,
     ]
 
     visibility.change(
@@ -1080,7 +1102,7 @@ async def email_approval_decision(token: str, request: Request):
         "You may close this page."
               )
 
-        return HTMLResponse(_approval_html(title, message))
+    return HTMLResponse(_approval_html(title, message))
 
 
 app = gr.mount_gradio_app(app, demo, path="/")

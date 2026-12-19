@@ -76,7 +76,7 @@ async def retrieve_node(state):
             token=token,
         )
 
-        mode = "github_mcp"
+        mode = files[0].get("retrieval_source", "github_mcp")
 
         # Only public repository content may enter the shared persistent cache.
         if visibility == "Public":
@@ -100,6 +100,7 @@ async def retrieve_node(state):
         if (
             "RATE_LIMIT" not in message
             and "RATE LIMIT" not in message
+            and "RATE-LIMIT" not in message
             and "429" not in message
         ):
             raise

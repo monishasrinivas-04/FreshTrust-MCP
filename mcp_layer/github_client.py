@@ -12,8 +12,12 @@ import json
 import logging
 import os
 import re
+import shutil
+import subprocess
+import tempfile
 import threading
 from contextlib import AsyncExitStack
+from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.error import HTTPError, URLError
 from urllib.parse import quote
@@ -666,37 +670,69 @@ class GitHubMCPClient:
                     "Private GitHub MCP retrieval failed. Check the application logs for the diagnostic reason."
                 ) from None
 
-        # Run the synchronous bridge away from LangGraph's asyncio event loop.
+        # Public repositories: keep the existing anonymous GitHub REST/raw
+        # HTTPS path as primary. Use Git CLI only if that path fails.
         try:
             return await asyncio.to_thread(
                 _retrieve_public_sync, owner, repo, question or "", max_files
             )
-        except Exception as exc:
-            detail = " ".join(str(exc).split())
-
-            # Redact token-shaped strings before logging.
-            detail = re.sub(
+        except Exception as api_exc:
+            api_detail = " ".join(str(api_exc).split())
+            api_detail = re.sub(
                 r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b",
                 "[REDACTED_GITHUB_TOKEN]",
-                detail,
-            )
-            detail = re.sub(
-                r"(?i)(authorization\s*[:=]\s*bearer\s+)[^\s,;]+",
-                r"\1[REDACTED]",
-                detail,
+                api_detail,
             )
 
-            log.error(
-                "Public GitHub retrieval failed for %s/%s (%s): %s",
+            log.warning(
+                "Public GitHub API retrieval failed for %s/%s (%s): %s. "
+                "Attempting Git CLI fallback.",
                 owner,
                 repo,
-                type(exc).__name__,
-                detail[:400] or "No exception detail was provided.",
+                type(api_exc).__name__,
+                api_detail[:400] or "No exception detail was provided.",
             )
 
-            raise RuntimeError(
-                "Anonymous public GitHub retrieval failed. Check the Render service logs for the diagnostic reason."
-            ) from None
+            try:
+                files = await asyncio.to_thread(
+                    _retrieve_public_git_cli_sync,
+                    owner,
+                    repo,
+                    question or "",
+                    max_files,
+                )
+                log.info(
+                    "Git CLI fallback retrieved %d files from public repository %s/%s.",
+                    len(files),
+                    owner,
+                    repo,
+                )
+                return files
+            except Exception as git_exc:
+                git_detail = " ".join(str(git_exc).split())
+                git_detail = re.sub(
+                    r"(?i)\b(?:gh[pousr]_[A-Za-z0-9_]{10,}|github_pat_[A-Za-z0-9_]{10,})\b",
+                    "[REDACTED_GITHUB_TOKEN]",
+                    git_detail,
+                )
+
+                log.error(
+                    "Both public retrieval methods failed for %s/%s. "
+                    "GitHub API error (%s): %s. Git CLI error (%s): %s.",
+                    owner,
+                    repo,
+                    type(api_exc).__name__,
+                    api_detail[:400] or "No exception detail was provided.",
+                    type(git_exc).__name__,
+                    git_detail[:400] or "No exception detail was provided.",
+                )
+
+                raise RuntimeError(
+                    "Public GitHub API retrieval failed "
+                    f"({type(api_exc).__name__}: {api_detail[:250]}). "
+                    "Git CLI fallback also failed "
+                    f"({type(git_exc).__name__}: {git_detail[:250]})."
+                ) from git_exc
 
 
 
@@ -914,6 +950,257 @@ def _github_raw_text(url: str) -> str:
         raise RuntimeError(f"Public file download failed with HTTP {exc.code}.") from None
     except (URLError, TimeoutError) as exc:
         raise RuntimeError(f"Could not download public repository file ({type(exc).__name__}).") from None
+
+
+def _retrieve_public_git_cli_sync(
+    owner: str,
+    repo: str,
+    question: str,
+    max_files: int,
+) -> List[Dict[str, Any]]:
+    """
+    Retrieve a public repository using a shallow Git clone.
+
+    This is used only after the anonymous GitHub REST/raw HTTPS retrieval
+    path fails. Private repositories must never call this function.
+
+    The returned commit_sha identifies the exact cloned repository snapshot.
+    File-level last-modified timestamps are left unknown because a depth-1
+    clone does not reliably contain each file's historical last-changing
+    commit.
+    """
+    git_executable = shutil.which("git")
+    if not git_executable:
+        raise RuntimeError(
+            "Git CLI fallback is unavailable: the 'git' executable was not "
+            "found in PATH."
+        )
+
+    clone_url = f"https://github.com/{owner}/{repo}.git"
+    timeout_seconds = max(
+        180,
+        int(settings.github_mcp_timeout_seconds or 0),
+    )
+
+    with tempfile.TemporaryDirectory(prefix="freshtrust-public-git-") as temp_dir:
+        repository_dir = Path(temp_dir) / "repository"
+
+        clone_result = subprocess.run(
+            [
+                git_executable,
+                "clone",
+                "--depth",
+                "1",
+                "--single-branch",
+                "--no-tags",
+                clone_url,
+                str(repository_dir),
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout_seconds,
+            check=False,
+        )
+
+        if clone_result.returncode != 0:
+            diagnostic = (clone_result.stderr or clone_result.stdout or "").strip()
+            raise RuntimeError(
+                "Git CLI could not clone the public repository"
+                + (f": {diagnostic[:500]}" if diagnostic else ".")
+            )
+
+        head_result = subprocess.run(
+            [
+                git_executable,
+                "-C",
+                str(repository_dir),
+                "rev-parse",
+                "HEAD",
+            ],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=30,
+            check=False,
+        )
+        if head_result.returncode != 0:
+            raise RuntimeError(
+                "Git CLI cloned the repository but could not determine its "
+                "HEAD commit."
+            )
+
+        snapshot_sha = head_result.stdout.strip()
+        if not re.fullmatch(r"[0-9a-fA-F]{40,64}", snapshot_sha):
+            raise RuntimeError(
+                "Git CLI returned an invalid repository snapshot commit SHA."
+            )
+
+        # Read tree entries in NUL-delimited form so paths containing spaces
+        # or unusual characters are not split incorrectly.
+        tree_result = subprocess.run(
+            [
+                git_executable,
+                "-C",
+                str(repository_dir),
+                "ls-tree",
+                "-r",
+                "--full-tree",
+                "-z",
+                "HEAD",
+            ],
+            capture_output=True,
+            timeout=60,
+            check=False,
+        )
+        if tree_result.returncode != 0:
+            diagnostic = tree_result.stderr.decode(
+                "utf-8", errors="replace"
+            ).strip()
+            raise RuntimeError(
+                "Git CLI could not list repository files"
+                + (f": {diagnostic[:400]}" if diagnostic else ".")
+            )
+
+        candidates: List[str] = []
+        for entry in tree_result.stdout.split(b"\0"):
+            if not entry:
+                continue
+
+            metadata, separator, raw_path = entry.partition(b"\t")
+            if not separator:
+                continue
+
+            metadata_parts = metadata.decode(
+                "ascii", errors="replace"
+            ).split()
+            if len(metadata_parts) != 3:
+                continue
+
+            file_mode, object_type, _object_sha = metadata_parts
+
+            # Only regular tracked files are retrieved. Exclude symlinks,
+            # submodules, and tree entries.
+            if object_type != "blob" or file_mode == "120000":
+                continue
+
+            path = raw_path.decode("utf-8", errors="replace")
+            if not path:
+                continue
+
+            try:
+                validate_repository_path(path)
+            except (PermissionError, ValueError):
+                continue
+
+            path_parts = path.split("/")
+            if any(part.lower() in IGNORED_PARTS for part in path_parts):
+                continue
+
+            suffix = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
+            manifest_name = path.rsplit("/", 1)[-1].lower()
+
+            if (
+                suffix in SUPPORTED_SUFFIXES
+                or manifest_name in {"pipfile.lock", "poetry.lock"}
+            ):
+                candidates.append(path)
+
+        if not candidates:
+            raise RuntimeError(
+                f"No supported source files were found in public repository "
+                f"{owner}/{repo} using Git CLI."
+            )
+
+        question_terms = {
+            term.lower()
+            for term in re.findall(r"[A-Za-z0-9_]{3,}", question or "")
+        }
+
+        ranked_paths = []
+        for path in candidates:
+            lower = path.lower()
+            score = sum(1 for term in question_terms if term in lower)
+
+            if lower in {
+                "readme.md",
+                "pyproject.toml",
+                "requirements.txt",
+                "pipfile.lock",
+                "poetry.lock",
+                "package.json",
+            }:
+                score += 5
+            elif lower.endswith(("/readme.md", "/main.py", "/app.py")):
+                score += 3
+
+            ranked_paths.append((score, path))
+
+        ranked_paths.sort(
+            key=lambda item: (
+                -item[0],
+                item[1].count("/"),
+                item[1].lower(),
+            )
+        )
+        selected_paths = [
+            path for _, path in ranked_paths[:max_files]
+        ]
+
+        files: List[Dict[str, Any]] = []
+        repository_root = repository_dir.resolve()
+
+        for path in selected_paths:
+            file_path = repository_dir.joinpath(*path.split("/"))
+
+            try:
+                # Do not follow symlinks or paths resolving outside the clone.
+                if file_path.is_symlink():
+                    continue
+
+                resolved_path = file_path.resolve(strict=True)
+                if not resolved_path.is_relative_to(repository_root):
+                    continue
+                if not resolved_path.is_file():
+                    continue
+
+                with resolved_path.open(
+                    "r",
+                    encoding="utf-8",
+                    errors="replace",
+                ) as source_file:
+                    content = source_file.read(
+                        settings.max_file_chars
+                    ).strip()
+            except (OSError, RuntimeError, ValueError):
+                continue
+
+            if not content:
+                continue
+
+            files.append(
+                {
+                    "path": path,
+                    "content": content,
+                    # This SHA identifies the exact snapshot from which
+                    # content was read; it is not claimed as the file's
+                    # historical last-modified commit.
+                    "commit_sha": snapshot_sha,
+                    "commit_timestamp": None,
+                    "retrieval_source": "github_cli_fallback",
+                    "repository_snapshot_sha": snapshot_sha,
+                }
+            )
+
+        if not files:
+            raise RuntimeError(
+                f"Git CLI cloned public repository {owner}/{repo}, but no "
+                "readable supported source files could be extracted."
+            )
+
+        return files
 
 
 def _retrieve_public_sync(owner: str, repo: str, question: str, max_files: int):
