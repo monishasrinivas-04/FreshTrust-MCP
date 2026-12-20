@@ -52,3 +52,59 @@ def test_duplicate_packages_are_deduplicated():
         {"path": "dev/requirements.txt", "content": "requests==2.31.0"},
     ])
     assert len(result["packages"]) == 1
+
+def test_uv_and_pep751_pylock_parse_resolved_registry_versions():
+    uv_lock = '''version = 1
+requires-python = ">=3.10"
+
+[[package]]
+name = "requests"
+version = "2.32.3"
+source = { registry = "https://pypi.org/simple" }
+
+[[package]]
+name = "local-lib"
+version = "1.0.0"
+source = { git = "https://example.com/repo.git" }
+'''
+    pylock = '''lock-version = "1.0"
+created-by = "test"
+
+[[packages]]
+name = "urllib3"
+version = "2.2.3"
+'''
+    result = parse_dependency_manifests([
+        {"path": "uv.lock", "content": uv_lock},
+        {"path": "pylock.toml", "content": pylock},
+    ])
+    assert {(p["name"], p["version"]) for p in result["packages"]} == {
+        ("requests", "2.32.3"),
+        ("urllib3", "2.2.3"),
+    }
+    assert len(result["skipped"]) == 1
+    assert "Non-registry" in result["skipped"][0]["reason"]
+
+
+def test_pdm_lock_parses_locked_versions():
+    pdm = json.dumps({"metadata": {"lock_version": "4.5"}, "packages": [
+        {"name": "flask", "version": "3.0.2"},
+        {"name": "requests", "version": "2.31.0"},
+    ]})
+    result = parse_dependency_manifests([{"path": "pdm.lock", "content": pdm}])
+    assert {(p["name"], p["version"]) for p in result["packages"]} == {
+        ("flask", "3.0.2"),
+        ("requests", "2.31.0"),
+    }
+
+
+def test_named_pylock_variant_is_recognized():
+    pylock = '''lock-version = "1.0"
+created-by = "test"
+
+[[packages]]
+name = "idna"
+version = "3.7"
+'''
+    result = parse_dependency_manifests([{"path": "pylock.production.toml", "content": pylock}])
+    assert [(p["name"], p["version"]) for p in result["packages"]] == [("idna", "3.7")]

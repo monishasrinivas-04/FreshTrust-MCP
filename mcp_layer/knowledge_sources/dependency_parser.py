@@ -1,7 +1,8 @@
+
 """Parse supported dependency manifests into exact package/version pairs.
 
-Only exact, pinned versions are sent to OSV. Ranges and unpinned entries are
-reported as skipped rather than guessed.
+Only exact, pinned versions are sent to OSV. Ranges, unpinned entries,
+and non-registry sources are reported as skipped rather than guessed.
 """
 from __future__ import annotations
 
@@ -12,16 +13,25 @@ from typing import Any
 
 
 _PINNED_REQUIREMENT = re.compile(
-    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]+\])?\s*==\s*([A-Za-z0-9][A-Za-z0-9.+!_-]*)\s*(?:;.*)?$"
+    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*"
+    r"(?:\[[^\]]+\])?\s*==\s*"
+    r"([A-Za-z0-9][A-Za-z0-9.+!_-]*)\s*(?:;.*)?$"
 )
-_EXACT_VERSION = re.compile(r"^(?:==)?\s*([0-9][A-Za-z0-9.+!_-]*)\s*$")
+
+_EXACT_VERSION = re.compile(
+    r"^(?:==)?\s*([0-9][A-Za-z0-9.+!_-]*)\s*$"
+)
 
 
 def _normalise_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
-def _record(name: str, version: str, ecosystem: str) -> dict[str, str]:
+def _record(
+    name: str,
+    version: str,
+    ecosystem: str = "PyPI",
+) -> dict[str, str]:
     return {
         "name": name.strip(),
         "normalized_name": _normalise_name(name),
@@ -30,132 +40,525 @@ def _record(name: str, version: str, ecosystem: str) -> dict[str, str]:
     }
 
 
-def _parse_requirements(content: str, path: str, packages: list, skipped: list) -> None:
+def _skip(
+    skipped: list,
+    path: str,
+    dependency: str,
+    reason: str,
+    line: int | None = None,
+) -> None:
+    entry = {
+        "manifest": path,
+        "dependency": str(dependency)[:120],
+        "reason": reason,
+    }
+
+    if line is not None:
+        entry["line"] = line
+
+    skipped.append(entry)
+
+
+def _parse_requirements(
+    content: str,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
     for line_number, raw_line in enumerate(content.splitlines(), start=1):
         line = raw_line.strip()
+
         if not line or line.startswith("#"):
             continue
+
         if line.startswith(("-", "git+", "http:", "https:", "file:")):
-            skipped.append({"manifest": path, "line": line_number, "dependency": line, "reason": "Editable, included, URL, VCS, or pip option is not resolved by this parser."})
+            _skip(
+                skipped,
+                path,
+                line,
+                "Editable, included, URL, VCS, or pip option is not resolved by this parser.",
+                line_number,
+            )
             continue
+
         line = line.split(" #", 1)[0].strip()
         match = _PINNED_REQUIREMENT.match(line)
+
         if match:
-            packages.append(_record(match.group(1), match.group(2), "PyPI"))
+            packages.append(_record(match.group(1), match.group(2)))
         else:
-            name_match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)
-            skipped.append({
-                "manifest": path,
-                "line": line_number,
-                "dependency": name_match.group(1) if name_match else line[:120],
-                "reason": "No exact == version pin was found; dependency was not queried.",
-            })
+            name_match = re.match(
+                r"^([A-Za-z0-9][A-Za-z0-9._-]*)",
+                line,
+            )
+
+            _skip(
+                skipped,
+                path,
+                name_match.group(1) if name_match else line,
+                "No exact == version pin was found; dependency was not queried.",
+                line_number,
+            )
 
 
-def _parse_pep508(value: str, path: str, skipped: list) -> dict | None:
+def _parse_pep508(
+    value: str,
+    path: str,
+    skipped: list,
+) -> dict | None:
     match = _PINNED_REQUIREMENT.match(value)
+
     if match:
-        return _record(match.group(1), match.group(2), "PyPI")
-    name_match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", value)
-    skipped.append({
-        "manifest": path,
-        "dependency": name_match.group(1) if name_match else value[:120],
-        "reason": "Dependency is not pinned to one exact == version.",
-    })
+        return _record(match.group(1), match.group(2))
+
+    name_match = re.match(
+        r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)",
+        value,
+    )
+
+    _skip(
+        skipped,
+        path,
+        name_match.group(1) if name_match else value,
+        "Dependency is not pinned to one exact == version.",
+    )
+
     return None
 
 
-def _parse_pyproject(content: str, path: str, packages: list, skipped: list) -> None:
+def _parse_pyproject(
+    content: str,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
     data = tomllib.loads(content)
+
+    if not isinstance(data, dict):
+        raise ValueError("pyproject root must be a TOML table")
+
     project = data.get("project", {})
-    for dependency in project.get("dependencies", []) or []:
+
+    if not isinstance(project, dict):
+        raise ValueError("[project] must be a TOML table")
+
+    dependencies = project.get("dependencies", []) or []
+
+    if not isinstance(dependencies, list):
+        raise ValueError("[project].dependencies must be a list")
+
+    for dependency in dependencies:
         parsed = _parse_pep508(str(dependency), path, skipped)
+
         if parsed:
             packages.append(parsed)
-    for group in (project.get("optional-dependencies", {}) or {}).values():
-        for dependency in group or []:
+
+    optional = project.get("optional-dependencies", {}) or {}
+
+    if not isinstance(optional, dict):
+        raise ValueError(
+            "[project.optional-dependencies] must be a TOML table"
+        )
+
+    for group in optional.values():
+        if not isinstance(group, list):
+            raise ValueError("Optional dependency groups must be lists")
+
+        for dependency in group:
             parsed = _parse_pep508(str(dependency), path, skipped)
+
             if parsed:
                 packages.append(parsed)
 
-    poetry = data.get("tool", {}).get("poetry", {})
+    tool = data.get("tool", {}) or {}
+
+    if not isinstance(tool, dict):
+        raise ValueError("[tool] must be a TOML table")
+
+    poetry = tool.get("poetry", {}) or {}
+
+    if not isinstance(poetry, dict):
+        raise ValueError("[tool.poetry] must be a TOML table")
+
     poetry_sections = [
         poetry.get("dependencies", {}) or {},
         poetry.get("dev-dependencies", {}) or {},
     ]
-    for group in (poetry.get("group", {}) or {}).values():
-        if isinstance(group, dict):
-            poetry_sections.append(group.get("dependencies", {}) or {})
+
+    groups = poetry.get("group", {}) or {}
+
+    if not isinstance(groups, dict):
+        raise ValueError("[tool.poetry.group] must be a TOML table")
+
+    for group in groups.values():
+        if not isinstance(group, dict):
+            continue
+
+        poetry_sections.append(
+            group.get("dependencies", {}) or {}
+        )
 
     for section in poetry_sections:
+        if not isinstance(section, dict):
+            raise ValueError(
+                "Poetry dependency sections must be TOML tables"
+            )
+
         for name, specification in section.items():
-            if name.lower() == "python":
+            if str(name).lower() == "python":
                 continue
-            version = specification.get("version") if isinstance(specification, dict) else specification
-            match = _EXACT_VERSION.match(str(version or ""))
-            if match:
-                packages.append(_record(name, match.group(1), "PyPI"))
+
+            if isinstance(specification, dict):
+                if any(
+                    key in specification
+                    for key in ("git", "url", "path")
+                ):
+                    _skip(
+                        skipped,
+                        path,
+                        str(name),
+                        "Poetry dependency uses a Git, URL, or local path source.",
+                    )
+                    continue
+
+                version = specification.get("version")
             else:
-                skipped.append({"manifest": path, "dependency": name, "reason": "Poetry constraint is not one exact version."})
+                version = specification
+
+            match = _EXACT_VERSION.match(str(version or ""))
+
+            if match:
+                packages.append(
+                    _record(str(name), match.group(1))
+                )
+            else:
+                _skip(
+                    skipped,
+                    path,
+                    str(name),
+                    "Poetry constraint is not one exact version.",
+                )
 
 
-def _parse_pipfile_lock(content: str, path: str, packages: list, skipped: list) -> None:
+def _parse_pipfile_lock(
+    content: str,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
     data = json.loads(content)
+
+    if not isinstance(data, dict):
+        raise ValueError("Pipfile.lock root must be a JSON object")
+
     for section_name in ("default", "develop"):
-        for name, specification in (data.get(section_name, {}) or {}).items():
-            version = specification.get("version") if isinstance(specification, dict) else None
+        section = data.get(section_name, {}) or {}
+
+        if not isinstance(section, dict):
+            raise ValueError(
+                f"Pipfile.lock [{section_name}] must be an object"
+            )
+
+        for name, specification in section.items():
+            if not isinstance(specification, dict):
+                _skip(
+                    skipped,
+                    path,
+                    str(name),
+                    "Lockfile entry is malformed.",
+                )
+                continue
+
+            version = specification.get("version")
             match = _EXACT_VERSION.match(str(version or ""))
+
             if match:
-                packages.append(_record(name, match.group(1), "PyPI"))
+                packages.append(
+                    _record(str(name), match.group(1))
+                )
             else:
-                skipped.append({"manifest": path, "dependency": name, "reason": "Lockfile entry has no exact version."})
+                _skip(
+                    skipped,
+                    path,
+                    str(name),
+                    "Lockfile entry has no exact version.",
+                )
 
 
-def _parse_poetry_lock(content: str, path: str, packages: list, skipped: list) -> None:
-    data = tomllib.loads(content)
-    for item in data.get("package", []) or []:
+def _is_non_registry_source(item: dict) -> bool:
+    """Identify direct URL, VCS, local, and other non-registry sources."""
+    source = item.get("source")
+
+    if isinstance(source, dict):
+        source_type = str(source.get("type", "")).lower()
+
+        if source_type in {
+            "git",
+            "directory",
+            "file",
+            "url",
+            "editable",
+            "vcs",
+            "path",
+        }:
+            return True
+
+        if any(
+            source.get(key)
+            for key in (
+                "git",
+                "directory",
+                "url",
+                "path",
+                "editable",
+                "vcs",
+            )
+        ):
+            return True
+
+    return any(
+        item.get(key)
+        for key in (
+            "url",
+            "vcs",
+            "git",
+            "directory",
+            "path",
+            "editable",
+            "direct_url",
+        )
+    )
+
+
+def _parse_lock_entries(
+    entries: Any,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
+    if isinstance(entries, dict):
+        entries = list(entries.values())
+
+    if not isinstance(entries, list):
+        raise ValueError(
+            "Lockfile package entries must be an array or object"
+        )
+
+    for item in entries:
+        if not isinstance(item, dict):
+            _skip(
+                skipped,
+                path,
+                "unknown",
+                "Lockfile package entry is malformed.",
+            )
+            continue
+
         name = item.get("name")
         version = item.get("version")
-        if name and version:
-            packages.append(_record(str(name), str(version), "PyPI"))
-        else:
-            skipped.append({"manifest": path, "dependency": str(name or "unknown"), "reason": "Lockfile entry is missing name or version."})
+
+        if not name:
+            _skip(
+                skipped,
+                path,
+                "unknown",
+                "Lockfile entry is missing its package name.",
+            )
+            continue
+
+        if _is_non_registry_source(item):
+            _skip(
+                skipped,
+                path,
+                str(name),
+                "Non-registry dependency source is not queried as a PyPI package.",
+            )
+            continue
+
+        match = _EXACT_VERSION.match(str(version or ""))
+
+        if not match:
+            _skip(
+                skipped,
+                path,
+                str(name),
+                "Lockfile entry has no valid exact version.",
+            )
+            continue
+
+        packages.append(
+            _record(str(name), match.group(1))
+        )
 
 
-def parse_dependency_manifests(files: list[dict[str, Any]]) -> dict[str, list]:
-    """Parse files returned by GitHub retrieval.
+def _parse_toml_lock_packages(
+    content: str,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
+    data = tomllib.loads(content)
 
-    Supported: requirements.txt, pyproject.toml, Pipfile.lock, poetry.lock.
-    Unknown manifests are ignored. Malformed supported manifests raise a
-    ValueError naming the file so the caller does not silently claim a scan.
+    if not isinstance(data, dict):
+        raise ValueError("Lockfile root must be a TOML table")
+
+    basename = (
+        path.replace("\\", "/")
+        .rsplit("/", 1)[-1]
+        .lower()
+    )
+
+    if basename.startswith("pylock.") or basename == "pylock.toml":
+        entries = data.get("packages", [])
+    else:
+        # Poetry and uv lockfiles use [[package]].
+        entries = data.get("package", [])
+
+    _parse_lock_entries(
+        entries,
+        path,
+        packages,
+        skipped,
+    )
+
+
+def _parse_pdm_lock(
+    content: str,
+    path: str,
+    packages: list,
+    skipped: list,
+) -> None:
+    """Parse JSON- or TOML-formatted PDM lockfiles."""
+
+    try:
+        data = json.loads(content)
+    except json.JSONDecodeError:
+        data = tomllib.loads(content)
+
+    if not isinstance(data, dict):
+        raise ValueError(
+            "PDM lockfile root must be a JSON object or TOML table"
+        )
+
+    entries = data.get("packages")
+
+    if entries is None:
+        entries = data.get("package", [])
+
+    _parse_lock_entries(
+        entries,
+        path,
+        packages,
+        skipped,
+    )
+
+
+def parse_dependency_manifests(
+    files: list[dict[str, Any]],
+) -> dict[str, list]:
+    """Parse supported dependency manifests retrieved from GitHub.
+
+    Supported:
+      - requirements.txt
+      - pyproject.toml
+      - Pipfile.lock
+      - poetry.lock
+      - uv.lock
+      - pdm.lock
+      - pylock.toml and named pylock.*.toml files
+
+    Lockfiles contribute resolved versions. Only exact versions from
+    registry-resolved dependencies are sent to OSV. Unsupported, unpinned,
+    and non-registry entries are reported as skipped.
     """
+
+    if not isinstance(files, list):
+        raise ValueError(
+            "Retrieved manifest files must be provided as a list"
+        )
+
     packages: list[dict] = []
     skipped: list[dict] = []
     manifests: list[str] = []
 
+    supported = {
+        "requirements.txt",
+        "pyproject.toml",
+        "pipfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
+    }
+
     for item in files:
-        path = str(item.get("path", ""))
-        basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
-        content = str(item.get("content", ""))
-        if basename not in {"requirements.txt", "pyproject.toml", "pipfile.lock", "poetry.lock"}:
+        if not isinstance(item, dict):
             continue
+
+        path = str(item.get("path", ""))
+
+        basename = (
+            path.replace("\\", "/")
+            .rsplit("/", 1)[-1]
+            .lower()
+        )
+
+        content = str(item.get("content", ""))
+
+        is_pylock = (
+            basename == "pylock.toml"
+            or (
+                basename.startswith("pylock.")
+                and basename.endswith(".toml")
+            )
+        )
+
+        if basename not in supported and not is_pylock:
+            continue
+
         manifests.append(path)
+
         try:
             if basename == "requirements.txt":
-                _parse_requirements(content, path, packages, skipped)
+                _parse_requirements(
+                    content, path, packages, skipped
+                )
+
             elif basename == "pyproject.toml":
-                _parse_pyproject(content, path, packages, skipped)
+                _parse_pyproject(
+                    content, path, packages, skipped
+                )
+
             elif basename == "pipfile.lock":
-                _parse_pipfile_lock(content, path, packages, skipped)
-            elif basename == "poetry.lock":
-                _parse_poetry_lock(content, path, packages, skipped)
+                _parse_pipfile_lock(
+                    content, path, packages, skipped
+                )
+
+            elif basename == "pdm.lock":
+                _parse_pdm_lock(
+                    content, path, packages, skipped
+                )
+
+            elif basename in {"poetry.lock", "uv.lock"} or is_pylock:
+                _parse_toml_lock_packages(
+                    content, path, packages, skipped
+                )
+
         except (ValueError, TypeError, json.JSONDecodeError) as exc:
-            raise ValueError(f"Could not parse dependency manifest '{path}': {type(exc).__name__}.") from None
+            raise ValueError(
+                f"Could not parse dependency manifest '{path}': "
+                f"{type(exc).__name__}."
+            ) from None
 
     # De-duplicate identical ecosystem/name/version tuples across manifests.
     unique: dict[tuple[str, str, str], dict] = {}
+
     for package in packages:
-        key = (package["ecosystem"], package["normalized_name"], package["version"])
+        key = (
+            package["ecosystem"],
+            package["normalized_name"],
+            package["version"],
+        )
+
         unique.setdefault(key, package)
 
     return {

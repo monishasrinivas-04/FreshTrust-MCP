@@ -11,7 +11,8 @@ from security.request_secret import encrypted_request_secret, get_request_secret
 
 MANIFEST_SEARCH = (
     "filename:requirements.txt OR filename:pyproject.toml OR "
-    "filename:Pipfile.lock OR filename:poetry.lock"
+    "filename:Pipfile.lock OR filename:poetry.lock OR "
+    "filename:uv.lock OR filename:pdm.lock OR filename:pylock.toml OR filename:pylock.*.toml"
 )
 
 
@@ -46,7 +47,8 @@ def run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:
     if not parsed["manifests"]:
         raise RuntimeError(
             "No supported dependency manifest was found. Supported files are "
-            "requirements.txt, pyproject.toml, Pipfile.lock, and poetry.lock."
+            "requirements.txt, pyproject.toml, Pipfile.lock, poetry.lock, "
+            "uv.lock, pdm.lock, and pylock.toml."
         )
 
     scan = OSVClient().scan(parsed["packages"]) if parsed["packages"] else {

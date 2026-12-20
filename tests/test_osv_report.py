@@ -1,78 +1,46 @@
 from agents.osv_report import format_osv_report
 
 
-def test_report_explains_findings_and_no_match_counts():
-    report = format_osv_report({
-        "repository": "owner/repo",
-        "manifests": ["requirements.txt"],
-        "skipped": [],
-        "scan": {
-            "checked": 3,
-            "findings": [
-                {
-                    "ecosystem": "PyPI",
-                    "package": "flask",
-                    "version": "1.0.0",
-                    "advisory": {"id": "GHSA-1234", "summary": "Test issue"},
-                },
-                {
-                    "ecosystem": "PyPI",
-                    "package": "flask",
-                    "version": "1.0.0",
-                    "advisory": {"id": "GHSA-1234", "summary": "Duplicate record"},
-                },
-            ],
-        },
-    })
-
-    assert "Exact package versions checked:** 3" in report
-    assert "Packages with OSV findings:** 1" in report
-    assert "Packages with no matching OSV finding:** 2" in report
-    assert "Distinct package/advisory records:** 1" in report
-    assert "OSV checked 3 exact package version(s)" in report
-    assert "not guaranteed" in report
-
-
-def test_report_groups_skipped_entries_by_reason():
-    reason = "No exact == version pin was found; dependency was not queried."
-    report = format_osv_report({
-        "repository": "owner/repo",
-        "manifests": ["requirements.txt"],
+def test_partial_assessment_reports_coverage_and_skipped_entries():
+    result = {
+        "repository": "google/GNM",
+        "manifests": ["pyproject.toml"],
+        "packages": [{"name": "flask", "version": "3.0.0", "ecosystem": "PyPI"}],
         "skipped": [
-            {"manifest": "requirements.txt", "dependency": "requests", "reason": reason},
-            {"manifest": "requirements.txt", "dependency": "numpy", "reason": reason},
-            {"manifest": "pyproject.toml", "dependency": "pandas", "reason": "Dependency is not pinned."},
+            {"manifest": "pyproject.toml", "dependency": "numpy", "reason": "Not exact."},
+            {"manifest": "pyproject.toml", "dependency": "pandas", "reason": "Not exact."},
         ],
         "scan": {"checked": 1, "findings": []},
-    })
-
-    assert "Dependency entries skipped:** 3" in report
-    assert "2 entries — No exact == version pin" in report
-    assert "`requests`, `numpy`" in report
-    assert "1 entry — Dependency is not pinned." in report
-
-
-def test_report_explains_when_no_exact_versions_were_checked():
-    report = format_osv_report({
-        "repository": "owner/repo",
-        "manifests": ["pyproject.toml"],
-        "skipped": [
-            {"manifest": "pyproject.toml", "dependency": "requests", "reason": "Range constraint"}
-        ],
-        "scan": {"checked": 0, "findings": []},
-    })
-
-    assert "No exact package versions were available to query." in report
-    assert "those dependencies were not checked against OSV" in report
+    }
+    report = format_osv_report(result)
+    assert "**Assessment status:** **Partial**" in report
+    assert "**Assessment coverage:** 33.3%" in report
+    assert "2 entr(y/ies)" in report
+    assert "OSV checked 1 of 3" in report
 
 
-def test_report_handles_empty_scan_without_claiming_security():
-    report = format_osv_report({
-        "repository": "owner/repo",
+def test_complete_assessment_is_explicit():
+    result = {
+        "repository": "example/project",
         "manifests": ["requirements.txt"],
+        "packages": [{"name": "flask", "version": "3.0.0", "ecosystem": "PyPI"}],
+        "skipped": [],
+        "scan": {"checked": 1, "findings": []},
+    }
+    report = format_osv_report(result)
+    assert "**Assessment status:** **Complete**" in report
+    assert "**Assessment coverage:** 100.0%" in report
+    assert "No dependency entries were skipped." in report
+
+
+def test_zero_packages_is_not_reported_as_clean_scan():
+    result = {
+        "repository": "example/project",
+        "manifests": ["pyproject.toml"],
+        "packages": [],
         "skipped": [],
         "scan": {"checked": 0, "findings": []},
-    })
-
-    assert "without submitting any exact package versions" in report
-    assert "No dependency-level security conclusion can be drawn." in report
+    }
+    report = format_osv_report(result)
+    assert "No dependencies identified" in report
+    assert "No dependency entries were identified" in report

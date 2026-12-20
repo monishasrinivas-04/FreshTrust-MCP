@@ -1,177 +1,324 @@
-"""Human-readable formatting for FreshTrust-MCP OSV dependency scan results."""
+
+"""Formatting helpers for OSV dependency assessment reports."""
 from __future__ import annotations
 
-from collections import Counter, defaultdict
-from typing import Any
 
+def _osv_fixed_versions(advisory: dict) -> list[str]:
+    """Extract fixed versions safely from OSV advisory data."""
+    fixed = set()
 
-def _osv_fixed_versions(advisory: dict[str, Any]) -> list[str]:
-    fixed: set[str] = set()
-    for affected in advisory.get("affected", []) or []:
+    if not isinstance(advisory, dict):
+        return []
+
+    affected_items = advisory.get("affected", [])
+    if not isinstance(affected_items, list):
+        return []
+
+    for affected in affected_items:
         if not isinstance(affected, dict):
             continue
-        for version_range in affected.get("ranges", []) or []:
+
+        ranges = affected.get("ranges", [])
+        if not isinstance(ranges, list):
+            continue
+
+        for version_range in ranges:
             if not isinstance(version_range, dict):
                 continue
-            for event in version_range.get("events", []) or []:
+
+            events = version_range.get("events", [])
+            if not isinstance(events, list):
+                continue
+
+            for event in events:
                 if isinstance(event, dict) and event.get("fixed"):
                     fixed.add(str(event["fixed"]))
+
     return sorted(fixed)
 
 
-def _unique_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Deduplicate package/advisory records before counting and displaying them."""
-    unique: dict[tuple[str, str, str, str], dict[str, Any]] = {}
-    for item in findings:
-        if not isinstance(item, dict):
+def format_osv_report(result: dict) -> str:
+    """Render OSV findings and distinguish full from partial assessment."""
+
+    if not isinstance(result, dict):
+        result = {}
+
+    scan = result.get("scan", {})
+    if not isinstance(scan, dict):
+        scan = {}
+
+    findings = scan.get("findings", [])
+    if not isinstance(findings, list):
+        findings = []
+
+    packages = result.get("packages", [])
+    if not isinstance(packages, list):
+        packages = []
+
+    skipped = result.get("skipped", [])
+    if not isinstance(skipped, list):
+        skipped = []
+
+    manifests = result.get("manifests", [])
+    if not isinstance(manifests, list):
+        manifests = []
+
+    try:
+        checked = max(0, int(scan.get("checked", 0) or 0))
+    except (TypeError, ValueError):
+        checked = 0
+
+    # Ignore malformed records rather than allowing the report to crash.
+    valid_packages = [
+        item for item in packages if isinstance(item, dict)
+    ]
+    valid_skipped = [
+        item for item in skipped if isinstance(item, dict)
+    ]
+    valid_findings = [
+        item for item in findings if isinstance(item, dict)
+    ]
+
+    package_count = len(valid_packages)
+    skipped_count = len(valid_skipped)
+
+    # Packages are already deduplicated by the dependency parser.
+    total_entries = package_count + skipped_count
+
+    # Coverage represents successfully checked unique packages relative
+    # to all identified queryable and skipped dependency entries.
+    checked_for_coverage = min(checked, package_count)
+
+    coverage = (
+        checked_for_coverage / total_entries * 100.0
+        if total_entries
+        else 0.0
+    )
+
+    vulnerable_packages = set()
+    distinct_records = set()
+
+    for item in valid_findings:
+        ecosystem = item.get("ecosystem")
+        package = item.get("package")
+        version = item.get("version")
+
+        if not all((ecosystem, package, version)):
             continue
-        advisory = item.get("advisory") or {}
-        key = (
-            str(item.get("ecosystem", "Unknown")),
-            str(item.get("package", "unknown")),
-            str(item.get("version", "unknown")),
-            str(advisory.get("id") or "Unknown ID"),
+
+        package_key = (
+            str(ecosystem),
+            str(package),
+            str(version),
         )
-        unique.setdefault(key, item)
-    return list(unique.values())
+        vulnerable_packages.add(package_key)
 
+        advisory = item.get("advisory", {})
+        if not isinstance(advisory, dict):
+            advisory = {}
 
-def _skipped_summary(skipped: list[dict[str, Any]]) -> list[str]:
-    """Group skipped manifest entries by reason and show a small useful sample."""
-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)
-    for item in skipped:
-        if isinstance(item, dict):
-            reason = str(item.get("reason") or "Reason not provided")
-            grouped[reason].append(item)
-
-    lines = ["", "### Dependencies not checked", f"**Skipped entries:** {len(skipped)}"]
-    for reason, entries in sorted(grouped.items(), key=lambda pair: (-len(pair[1]), pair[0])):
-        lines.append(f"- **{len(entries)} {'entry' if len(entries) == 1 else 'entries'} — {reason}**")
-        manifests = Counter(
-            str(entry.get("manifest"))
-            for entry in entries
-            if entry.get("manifest")
+        distinct_records.add(
+            (*package_key, advisory.get("id") or "Unknown ID")
         )
-        if manifests:
-            manifest_text = ", ".join(
-                f"`{name}` ({count})" for name, count in sorted(manifests.items())
-            )
-            lines.append(f"  - Manifest(s): {manifest_text}")
-        samples = list(dict.fromkeys(
-            str(entry.get("dependency", "unknown"))
-            for entry in entries
-            if entry.get("dependency")
-        ))
-        if samples:
-            shown = samples[:5]
-            suffix = f"; and {len(samples) - 5} more" if len(samples) > 5 else ""
-            lines.append(f"  - Examples: {', '.join(f'`{name}`' for name in shown)}{suffix}")
-    return lines
 
+    no_match = max(
+        0,
+        checked_for_coverage - len(vulnerable_packages),
+    )
 
-def format_osv_report(result: dict[str, Any]) -> str:
-    """Format scan output with counts and interpretation grounded in scan data."""
-    scan = result.get("scan") or {}
-    findings = _unique_findings(scan.get("findings", []) or [])
-    checked = max(0, int(scan.get("checked", 0) or 0))
-    manifests = result.get("manifests", []) or []
-    skipped = result.get("skipped", []) or []
+    # A scan is complete only if every unique package was checked
+    # and no dependencies were skipped.
+    if total_entries == 0:
+        assessment = "No dependencies identified"
+    elif skipped_count == 0 and checked == package_count:
+        assessment = "Complete"
+    else:
+        assessment = "Partial"
 
-    packages_with_findings = {
-        (
-            str(item.get("ecosystem", "Unknown")),
-            str(item.get("package", "unknown")),
-            str(item.get("version", "unknown")),
-        )
-        for item in findings
-    }
-    packages_without_findings = max(0, checked - len(packages_with_findings))
+    repository = result.get("repository", "Unknown repository")
 
     lines = [
         "## OSV dependency vulnerability report",
-        f"**Repository:** `{result.get('repository', 'Unknown repository')}`",
+        f"**Repository:** `{repository}`",
+        f"**Assessment status:** **{assessment}**",
         "",
         f"- **Dependency manifests retrieved:** {len(manifests)}",
+        f"- **Dependency entries identified:** {total_entries}",
         f"- **Exact package versions checked:** {checked}",
-        f"- **Packages with OSV findings:** {len(packages_with_findings)}",
-        f"- **Packages with no matching OSV finding:** {packages_without_findings}",
-        f"- **Distinct package/advisory records:** {len(findings)}",
-        f"- **Dependency entries skipped:** {len(skipped)}",
+        f"- **Assessment coverage:** {coverage:.1f}%",
+        f"- **Packages with OSV findings:** {len(vulnerable_packages)}",
+        f"- **Packages with no matching OSV finding:** {no_match}",
+        f"- **Distinct package/advisory records:** {len(distinct_records)}",
+        f"- **Dependency entries skipped:** {skipped_count}",
+        "",
+        "### Dependency manifests",
     ]
 
-    if checked:
-        interpretation = (
-            f"OSV checked {checked} exact package version(s) from "
-            f"{len(manifests)} retrieved manifest(s). It returned "
-            f"{len(findings)} distinct package/advisory record(s) affecting "
-            f"{len(packages_with_findings)} package version(s). No matching OSV "
-            f"record was returned for {packages_without_findings} checked "
-            f"package version(s)."
-        )
-        if skipped:
-            interpretation += (
-                f" Another {len(skipped)} dependency entr(y/ies) could not be "
-                "queried and are not included in the checked count."
-            )
-        lines.extend(["", "### What this scan means", interpretation])
-    elif skipped:
-        lines.extend([
-            "",
-            "### What this scan means",
-            "No exact package versions were available to query. "
-            f"The parser skipped {len(skipped)} dependency {'entry' if len(skipped) == 1 else 'entries'}, so "
-            "those dependencies were not checked against OSV.",
-        ])
-    else:
-        lines.extend([
-            "",
-            "### What this scan means",
-            "The scan completed without submitting any exact package versions "
-            "to OSV. No dependency-level security conclusion can be drawn.",
-        ])
+    lines.extend(
+        f"- `{path}`"
+        for path in manifests
+    )
 
-    lines.extend(["", "### Dependency manifests"])
-    if manifests:
-        lines.extend(f"- `{path}`" for path in manifests)
-    else:
-        lines.append("- No supported dependency manifests were retrieved.")
-
-    if findings:
+    # Display vulnerability findings without duplicate advisory records.
+    if valid_findings:
         lines.extend(["", "### Vulnerabilities"])
-        for item in findings:
-            advisory = item.get("advisory") or {}
+        seen = set()
+
+        for item in valid_findings:
+            ecosystem = item.get("ecosystem")
+            package = item.get("package")
+            version = item.get("version")
+
+            if not all((ecosystem, package, version)):
+                continue
+
+            advisory = item.get("advisory", {})
+            if not isinstance(advisory, dict):
+                advisory = {}
+
             vulnerability_id = advisory.get("id") or "Unknown ID"
-            summary = str(advisory.get("summary") or "No summary supplied by OSV.").replace("\n", " ")
+
+            key = (
+                ecosystem,
+                package,
+                version,
+                vulnerability_id,
+            )
+
+            if key in seen:
+                continue
+
+            seen.add(key)
+
+            summary = (
+                advisory.get("summary")
+                or "No summary supplied by OSV."
+            )
+            summary = str(summary).replace("\n", " ")
+
             lines.extend([
-                f"#### {vulnerability_id} — `{item.get('package', 'unknown')}=={item.get('version', 'unknown')}`",
-                f"- **Ecosystem:** {item.get('ecosystem', 'Unknown')}",
+                f"#### {vulnerability_id} — `{package}=={version}`",
+                f"- **Ecosystem:** {ecosystem}",
                 f"- **Summary:** {summary[:500]}",
             ])
+
             fixed = _osv_fixed_versions(advisory)
+
             if fixed:
-                lines.append(
-                    f"- **Fixed version(s) reported:** {', '.join(f'`{version}`' for version in fixed)}"
+                fixed_text = ", ".join(
+                    f"`{version}`" for version in fixed
                 )
-            references = [
-                reference.get("url")
-                for reference in advisory.get("references", []) or []
-                if isinstance(reference, dict) and reference.get("url")
-            ]
-            if references:
-                lines.append(f"- **References:** [OSV advisory]({references[0]})")
-            elif advisory.get("details_unavailable"):
                 lines.append(
-                    "- **Advisory details:** OSV returned the ID, but full details could not be retrieved."
+                    f"- **Fixed version(s) reported:** {fixed_text}"
                 )
 
-    if skipped:
-        lines.extend(_skipped_summary(skipped))
+            references = advisory.get("references", [])
+
+            if not isinstance(references, list):
+                references = []
+
+            reference_urls = [
+                ref.get("url")
+                for ref in references
+                if isinstance(ref, dict) and ref.get("url")
+            ]
+
+            if reference_urls:
+                lines.append(
+                    f"- **References:** [OSV advisory]({reference_urls[0]})"
+                )
+            elif advisory.get("details_unavailable"):
+                lines.append(
+                    "- **Advisory details:** OSV returned the ID, "
+                    "but full details could not be retrieved."
+                )
+
+    # Group skipped dependencies by reason.
+    if valid_skipped:
+        lines.extend(["", "### Dependencies not checked"])
+
+        grouped = {}
+
+        for item in valid_skipped:
+            reason = item.get(
+                "reason",
+                "No skip reason supplied.",
+            )
+            grouped.setdefault(str(reason), []).append(item)
+
+        for reason, entries in sorted(
+            grouped.items(),
+            key=lambda pair: (-len(pair[1]), pair[0]),
+        ):
+            lines.append(
+                f"- **{len(entries)} entr(y/ies):** {reason}"
+            )
+
+            by_manifest = {}
+
+            for item in entries:
+                manifest = item.get(
+                    "manifest",
+                    "unknown manifest",
+                )
+                by_manifest[manifest] = (
+                    by_manifest.get(manifest, 0) + 1
+                )
+
+            if by_manifest:
+                manifest_text = ", ".join(
+                    f"`{name}` ({count})"
+                    for name, count in sorted(by_manifest.items())
+                )
+                lines.append(
+                    f"  - Manifest(s): {manifest_text}"
+                )
+
+            examples = list(dict.fromkeys(
+                item.get("dependency", "unknown")
+                for item in entries
+            ))[:5]
+
+            if examples:
+                example_text = ", ".join(
+                    f"`{name}`" for name in examples
+                )
+                lines.append(
+                    f"  - Examples: {example_text}"
+                )
+
+    # Explain the assessment status.
+    if assessment == "Complete":
+        interpretation = (
+            f"OSV checked all {checked} unique package versions "
+            "identified by the retrieved supported manifests. "
+            "No dependency entries were skipped."
+        )
+
+    elif assessment == "No dependencies identified":
+        interpretation = (
+            "No dependency entries were identified in the retrieved "
+            "manifests, so no OSV package queries were made."
+        )
+
+    else:
+        interpretation = (
+            f"OSV checked {checked_for_coverage} of {total_entries} "
+            f"identified dependency entries ({coverage:.1f}% coverage). "
+            f"{skipped_count} entries were skipped or unresolved and "
+            "are not included in the vulnerability result."
+        )
 
     lines.extend([
         "",
-        "> **Important:** A package with no matching OSV record is not guaranteed "
-        "to be secure. This report reflects the OSV data returned at scan time. "
-        "Only exact dependency versions parsed from the supported manifests are "
-        "queried; skipped or unresolved dependencies are not assessed.",
+        "### What this scan means",
+        interpretation,
+        "This assessment covers the supported manifests retrieved by "
+        "the repository scan; it does not guarantee that every "
+        "dependency in the repository was discovered. A package with "
+        "no matching OSV record is not guaranteed to be secure. "
+        "This report reflects the OSV data returned at scan time and "
+        "covers only the exact versions successfully submitted to OSV.",
     ])
+
     return "\n".join(lines)
