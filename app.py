@@ -23,6 +23,7 @@ import uvicorn
 
 from agents.orchestrator import run_query
 from agents.dependency_scan import run_dependency_scan
+from agents.osv_report import format_osv_report as _format_osv_report
 from evaluation.metrics import (
     calculate_run_metrics,
     record_execution,
@@ -519,85 +520,6 @@ OSV_SCAN_APPROVAL_QUESTION = (
 
 def invalidate_osv_approval():
     return None, "OSV scan approval invalidated because the request details changed."
-
-
-def _osv_fixed_versions(advisory):
-    fixed = set()
-    for affected in advisory.get("affected", []) or []:
-        for version_range in affected.get("ranges", []) or []:
-            for event in version_range.get("events", []) or []:
-                if event.get("fixed"):
-                    fixed.add(str(event["fixed"]))
-    return sorted(fixed)
-
-
-def _format_osv_report(result):
-    scan = result["scan"]
-    findings = scan.get("findings", [])
-    checked = scan.get("checked", 0)
-    vulnerable_packages = {
-        (item["ecosystem"], item["package"], item["version"])
-        for item in findings
-    }
-    no_match = max(0, checked - len(vulnerable_packages))
-
-    lines = [
-        "## OSV dependency vulnerability report",
-        f"**Repository:** `{result['repository']}`",
-        "",
-        f"- **Manifests retrieved:** {len(result['manifests'])}",
-        f"- **Exact package versions checked:** {checked}",
-        f"- **Packages with OSV findings:** {len(vulnerable_packages)}",
-        f"- **Packages with no matching OSV finding:** {no_match}",
-        f"- **Vulnerability records:** {len(findings)}",
-        "",
-        "### Dependency manifests",
-    ]
-    lines.extend(f"- `{path}`" for path in result["manifests"])
-
-    if findings:
-        lines.extend(["", "### Vulnerabilities"])
-        seen = set()
-        for item in findings:
-            advisory = item.get("advisory", {})
-            vulnerability_id = advisory.get("id") or "Unknown ID"
-            key = (item["ecosystem"], item["package"], item["version"], vulnerability_id)
-            if key in seen:
-                continue
-            seen.add(key)
-            summary = (advisory.get("summary") or "No summary supplied by OSV.").replace("\n", " ")
-            lines.extend([
-                f"#### {vulnerability_id} — `{item['package']}=={item['version']}`",
-                f"- **Ecosystem:** {item['ecosystem']}",
-                f"- **Summary:** {summary[:500]}",
-            ])
-            fixed = _osv_fixed_versions(advisory)
-            if fixed:
-                lines.append(f"- **Fixed version(s) reported:** {', '.join(f'`{v}`' for v in fixed)}")
-            references = [
-                ref.get("url") for ref in advisory.get("references", []) or []
-                if isinstance(ref, dict) and ref.get("url")
-            ]
-            if references:
-                lines.append(f"- **References:** [OSV advisory]({references[0]})")
-            elif advisory.get("details_unavailable"):
-                lines.append("- **Advisory details:** OSV returned the ID, but full details could not be retrieved.")
-
-    if result["skipped"]:
-        lines.extend(["", "### Dependencies not checked"])
-        for item in result["skipped"][:40]:
-            location = f" ({item['manifest']})" if item.get("manifest") else ""
-            lines.append(f"- `{item.get('dependency', 'unknown')}`{location}: {item['reason']}")
-        if len(result["skipped"]) > 40:
-            lines.append(f"- ...and {len(result['skipped']) - 40} more skipped entries.")
-
-    lines.extend([
-        "",
-        "> A package with no matching OSV record is not guaranteed to be secure. "
-        "This report reflects the OSV data returned at scan time and only covers "
-        "exact dependency versions parsed from the supported manifests.",
-    ])
-    return "\n".join(lines)
 
 
 def scan_repository_dependencies(
