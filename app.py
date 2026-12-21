@@ -20,6 +20,8 @@ from fastapi import FastAPI, Request
 from fastapi.responses import HTMLResponse
 from urllib.parse import parse_qs
 import uvicorn
+import math
+import plotly.graph_objects as go
 
 from agents.orchestrator import run_query
 from agents.dependency_scan import run_dependency_scan
@@ -203,8 +205,14 @@ def request_private_email_approval(github_token, private_repository, question):
         )
 
 
-def invalidate_private_consent():
-    return None, "Request changed. Send a new email approval request before analyzing."
+def invalidate_private_consent(visibility="Private"):
+    """Invalidate private approval after an input change; keep public mode quiet."""
+    if visibility == "Private":
+        return None, gr.update(
+            value="Request changed. Send a new email approval request before analyzing.",
+            visible=True,
+        )
+    return None, gr.update(value="", visible=False)
 
 
 def _approval_html(title: str, message: str, token: str = "", show_actions: bool = False):
@@ -230,67 +238,382 @@ def _approval_html(title: str, message: str, token: str = "", show_actions: bool
 # 5. EVALUATION DISPLAY HELPERS
 # --------------------------------------------------
 
+def _is_missing(value):
+    """Return True for null-like values without treating valid zero/False as missing."""
+    if value is None:
+        return True
+    if isinstance(value, str):
+        return value.strip().casefold() in {"", "null", "none", "nan", "n/a"}
+    if isinstance(value, float) and (math.isnan(value) or math.isinf(value)):
+        return True
+    return False
+
+
+def _clean_cell(value):
+    """Prevent Python/JSON nulls from appearing literally in Gradio tables."""
+    return "" if _is_missing(value) else value
+
+
 def _metric_rows(metrics):
     rows = []
-
     sections = [
         ("Retrieval", metrics.get("retrieval", {})),
         ("Freshness", metrics.get("freshness", {})),
         ("Response grounding", metrics.get("response", {})),
         ("Latency", metrics.get("latency", {})),
     ]
-
+    labelled = metrics.get("retrieval", {}).get("labelled_evaluation", False)
+    unlabelled_metrics = {"precision_at_5", "recall_at_5", "mrr"}
     for section, values in sections:
+        if not isinstance(values, dict):
+            continue
         for key, value in values.items():
+            if _is_missing(value):
+                continue
+            if key in unlabelled_metrics and not labelled:
+                continue
             display = round(value, 4) if isinstance(value, float) else value
             rows.append([section, key.replace("_", " ").title(), display])
-
     return rows
 
 
 def _metric_summary_markdown(metrics):
-    """Compact, always-visible summary of the current run."""
+    """Show only metrics that were actually measured in this run."""
+    retrieval = metrics.get("retrieval", {})
+    sections = [
+        ("Retrieval", metrics.get("retrieval", {}), [
+            ("Retrieved unique files", "retrieved_unique_files", ""),
+            ("Mean similarity proxy", "mean_similarity_proxy", ""),
+            ("Top-1 similarity proxy", "top1_similarity_proxy", ""),
+            ("Precision@5", "precision_at_5", ""),
+            ("Recall@5", "recall_at_5", ""),
+            ("MRR", "mrr", ""),
+        ]),
+        ("Freshness", metrics.get("freshness", {}), [
+            ("Mean source freshness", "mean_freshness_score", ""),
+            ("Freshness coverage", "freshness_coverage_pct", "%"),
+            ("Recent sources", "recent_sources_pct", "%"),
+        ]),
+        ("Response grounding", metrics.get("response", {}), [
+            ("Citation provenance precision", "citation_provenance_precision_pct", "%"),
+        ]),
+        ("Latency", metrics.get("latency", {}), [
+            ("End-to-end latency", "total_seconds", " s"),
+        ]),
+    ]
+    lines = ["### Measured results"]
+    for title, values, fields in sections:
+        if not isinstance(values, dict):
+            continue
+        present = []
+        for label, key, suffix in fields:
+            value = values.get(key)
+            if _is_missing(value):
+                continue
+            if key in {"precision_at_5", "recall_at_5", "mrr"} and not retrieval.get("labelled_evaluation", False):
+                continue
+            if isinstance(value, float):
+                value = round(value, 4)
+            present.append(f"**{label}:** {value}{suffix}")
+        if present:
+            lines.append(f"**{title}** — " + " · ".join(present))
+    return "\n\n".join(lines) if len(lines) > 1 else ""
+
+
+def _results_overview_html(metrics):
+    """Compact summary containing only existing, non-null metrics."""
     retrieval = metrics.get("retrieval", {})
     freshness = metrics.get("freshness", {})
-    response = metrics.get("response", {})
     latency_data = metrics.get("latency", {})
+    candidates = [
+        ("Files retrieved", retrieval.get("retrieved_unique_files"), ""),
+        ("Mean similarity proxy", retrieval.get("mean_similarity_proxy"), ""),
+        ("Mean source freshness", freshness.get("mean_freshness_score"), ""),
+        ("End-to-end time", latency_data.get("total_seconds"), " s"),
+    ]
+    cards = []
+    for label, value, suffix in candidates:
+        if _is_missing(value):
+            continue
+        if isinstance(value, float):
+            value = round(value, 3)
+        cards.append(
+            '<div class="ft-result-card">'
+            f'<div class="ft-result-label">{html.escape(label)}</div>'
+            f'<div class="ft-result-value">{html.escape(str(value))}{suffix}</div>'
+            '</div>'
+        )
+    if not cards:
+        return ""
+    return '<div class="ft-results-grid">' + "".join(cards) + '</div>'
 
-    def fmt(value, suffix=""):
-        return "Not measured" if value is None else f"{value}{suffix}"
 
-    labelled = retrieval.get("labelled_evaluation", False)
-    note = (
-        "Expected relevant-file labels were supplied for this run."
-        if labelled else
-        "Precision@5, Recall@5 and MRR require expected relevant file paths; supply them above to calculate these metrics."
+def _row_value(row, index, key=None):
+    if isinstance(row, dict):
+        return row.get(key) if key else None
+    if isinstance(row, (list, tuple)) and len(row) > index:
+        return row[index]
+    return None
+
+
+def _normalise_provenance(provenance):
+    """Normalize the existing provenance table rows; do not derive new scores."""
+    normalized = []
+    for row in provenance or []:
+        if isinstance(row, dict):
+            values = [row.get("file"), row.get("lines"), row.get("similarity"),
+                      row.get("commit_sha"), row.get("source_url")]
+        elif isinstance(row, (list, tuple)):
+            values = list(row[:5]) + [None] * max(0, 5 - len(row))
+        else:
+            continue
+        if _is_missing(values[0]):
+            continue
+        normalized.append([_clean_cell(v) for v in values])
+    return normalized
+
+
+def _normalise_freshness(freshness_rows):
+    normalized = []
+    for row in freshness_rows or []:
+        if isinstance(row, dict):
+            values = [row.get("file"), row.get("age_hours"), row.get("freshness_score"),
+                      row.get("status"), row.get("commit_sha")]
+        elif isinstance(row, (list, tuple)):
+            values = list(row[:5]) + [None] * max(0, 5 - len(row))
+        else:
+            continue
+        if _is_missing(values[0]):
+            continue
+        normalized.append([_clean_cell(v) for v in values])
+    return normalized
+
+
+def _build_evidence_graph(provenance_rows, freshness_rows):
+    """Create a 3D repository-to-retrieved-file graph from actual provenance rows."""
+    provenance_rows = _normalise_provenance(provenance_rows)
+    freshness_rows = _normalise_freshness(freshness_rows)
+    if not provenance_rows:
+        return go.Figure().update_layout(
+            template="plotly_dark", title="No retrieved file evidence available",
+            annotations=[{"text": "No file-level provenance was returned for this run.",
+                          "xref": "paper", "yref": "paper", "x": 0.5, "y": 0.5,
+                          "showarrow": False}],
+            height=560,
+        ), []
+
+    freshness_by_file = {str(row[0]): row for row in freshness_rows}
+    count = len(provenance_rows)
+    node_details = []
+    file_x, file_y, file_z, file_text, file_custom = [], [], [], [], []
+    edge_x, edge_y, edge_z = [], [], []
+
+    # Coordinates are a visual layout only; they do not encode invented metrics.
+    for index, row in enumerate(provenance_rows):
+        angle = (2 * math.pi * index / max(count, 1))
+        radius = 2.2 + (0.35 * (index % 2))
+        x = radius * math.cos(angle)
+        y = radius * math.sin(angle)
+        z = ((index % 3) - 1) * 0.65
+        file_path, line_ref, similarity, commit_sha, source_url = row
+        fresh = freshness_by_file.get(str(file_path), [])
+        age = fresh[1] if len(fresh) > 1 else ""
+        freshness_score = fresh[2] if len(fresh) > 2 else ""
+        freshness_status = fresh[3] if len(fresh) > 3 else ""
+        detail = {
+            "file": file_path,
+            "lines": line_ref,
+            "similarity": similarity,
+            "commit_sha": commit_sha,
+            "source_url": source_url,
+            "age_hours": age,
+            "freshness_score": freshness_score,
+            "freshness_status": freshness_status,
+        }
+        node_details.append(detail)
+        file_x.append(x); file_y.append(y); file_z.append(z)
+        label = str(file_path)
+        hover_parts = [f"<b>{html.escape(label)}</b>"]
+        for name, value in [("Similarity", similarity), ("Lines", line_ref),
+                            ("Freshness score", freshness_score), ("Age (hours)", age),
+                            ("Status", freshness_status), ("Commit", commit_sha)]:
+            if not _is_missing(value):
+                hover_parts.append(f"{name}: {html.escape(str(value))}")
+        file_text.append("<br>".join(hover_parts))
+        file_custom.append(index)
+        edge_x.extend([0, x, None]); edge_y.extend([0, y, None]); edge_z.extend([0, z, None])
+
+    fig = go.Figure()
+    fig.add_trace(go.Scatter3d(
+        x=edge_x, y=edge_y, z=edge_z, mode="lines",
+        line=dict(color="rgba(110,140,180,0.45)", width=3),
+        hoverinfo="skip", name="Retrieved from repository",
+    ))
+    fig.add_trace(go.Scatter3d(
+        x=[0], y=[0], z=[0], mode="markers+text",
+        marker=dict(size=17, color="#8b5cf6", symbol="diamond", line=dict(width=1, color="#ddd6fe")),
+        text=["Repository"], textposition="bottom center",
+        hovertemplate="<b>Repository</b><extra></extra>", name="Repository",
+    ))
+
+    similarities = []
+    for item in node_details:
+        value = item.get("similarity")
+        try:
+            similarities.append(float(value) if not _is_missing(value) else None)
+        except (TypeError, ValueError):
+            similarities.append(None)
+    freshness_values = []
+    for item in node_details:
+        value = item.get("freshness_score")
+        try:
+            freshness_values.append(float(value) if not _is_missing(value) else None)
+        except (TypeError, ValueError):
+            freshness_values.append(None)
+
+    marker = dict(size=9, color="#22d3ee", line=dict(width=1, color="#cffafe"))
+    if any(value is not None for value in freshness_values):
+        marker.update(color=[v if v is not None else 0 for v in freshness_values],
+                      colorscale="Viridis", showscale=True,
+                      colorbar=dict(title="Freshness score"))
+    if any(value is not None for value in similarities):
+        marker["size"] = [8 + (max(0.0, min(1.0, v)) * 8) if v is not None else 8
+                          for v in similarities]
+    fig.add_trace(go.Scatter3d(
+        x=file_x, y=file_y, z=file_z, mode="markers+text",
+        marker=marker, text=[str(row[0]) for row in provenance_rows],
+        textposition="top center", customdata=file_custom,
+        hovertext=file_text, hovertemplate="%{hovertext}<extra></extra>",
+        name="Retrieved files",
+    ))
+    fig.update_layout(
+        template="plotly_dark", height=600,
+        margin=dict(l=0, r=0, t=35, b=0),
+        title="Repository evidence network",
+        scene=dict(xaxis=dict(visible=False), yaxis=dict(visible=False),
+                   zaxis=dict(visible=False), bgcolor="#0b1020",
+                   aspectmode="data"),
+        paper_bgcolor="#0b1020", plot_bgcolor="#0b1020",
+        legend=dict(orientation="h", y=-0.04),
     )
-    return (
-        "### Run metrics\\n"
-        f"- **Precision@5:** {fmt(retrieval.get('precision_at_5'))}  |  "
-        f"**Recall@5:** {fmt(retrieval.get('recall_at_5'))}  |  "
-        f"**MRR:** {fmt(retrieval.get('mrr'))}\\n"
-        f"- **Mean source freshness:** {fmt(freshness.get('mean_freshness_score'))}  |  "
-        f"**Freshness coverage:** {fmt(freshness.get('freshness_coverage_pct'), '%')}\\n"
-        f"- **Citation provenance precision:** {fmt(response.get('citation_provenance_precision_pct'), '%')}  |  "
-        f"**End-to-end latency:** {fmt(latency_data.get('total_seconds'), ' s')}\\n\\n"
-        f"*{note} Freshness measures source commit recency, not retrieval accuracy.*"
-    )
+    return fig, node_details
 
+
+def _build_freshness_chart(freshness_rows):
+    rows = _normalise_freshness(freshness_rows)
+    usable = []
+    for row in rows:
+        # The display rows contain file, age in hours, score, status, SHA.
+        if _is_missing(row[1]) and _is_missing(row[2]):
+            continue
+        usable.append(row)
+    if not usable:
+        return go.Figure().update_layout(
+            template="plotly_dark", title="Source freshness",
+            annotations=[{"text": "No timestamp or freshness score was returned.",
+                          "xref": "paper", "yref": "paper", "x": 0.5, "y": 0.5,
+                          "showarrow": False}], height=380)
+    fig = go.Figure()
+    scores = [float(row[2]) if not _is_missing(row[2]) else None for row in usable]
+    fig.add_trace(go.Bar(
+        x=[str(row[0]) for row in usable], y=scores,
+        marker_color="#22c55e", name="Freshness score",
+        customdata=[[row[1], row[3]] for row in usable],
+        hovertemplate="%{x}<br>Freshness score: %{y}<br>Age (hours): %{customdata[0]}<br>Status: %{customdata[1]}<extra></extra>",
+    ))
+    fig.update_layout(template="plotly_dark", title="Source freshness by retrieved file",
+                      height=380, yaxis_title="Freshness score", xaxis_title="Retrieved file",
+                      paper_bgcolor="#0b1020", plot_bgcolor="#0b1020")
+    fig.update_xaxes(tickangle=-30)
+    return fig
+
+
+def _build_retrieval_chart(provenance_rows):
+    rows = _normalise_provenance(provenance_rows)
+    usable = []
+    for rank, row in enumerate(rows, start=1):
+        try:
+            score = float(row[2]) if not _is_missing(row[2]) else None
+        except (TypeError, ValueError):
+            score = None
+        if score is not None:
+            usable.append((rank, row[0], score))
+    if not usable:
+        return go.Figure().update_layout(
+            template="plotly_dark", title="Retrieval ranking",
+            annotations=[{"text": "No similarity scores were returned.",
+                          "xref": "paper", "yref": "paper", "x": 0.5, "y": 0.5,
+                          "showarrow": False}], height=380)
+    fig = go.Figure(go.Bar(
+        x=[item[2] for item in usable], y=[str(item[1]) for item in usable],
+        orientation="h", marker_color="#818cf8",
+        customdata=[[item[0]] for item in usable],
+        hovertemplate="%{y}<br>Similarity: %{x}<br>Retrieved position: %{customdata[0]}<extra></extra>",
+    ))
+    fig.update_layout(template="plotly_dark", title="Retrieved file similarity ranking",
+                      height=max(340, 55 * len(usable)), xaxis_title="Similarity score",
+                      yaxis_title="Retrieved file", yaxis=dict(autorange="reversed"),
+                      paper_bgcolor="#0b1020", plot_bgcolor="#0b1020")
+    return fig
+
+
+def _build_latency_chart(latency_rows):
+    usable = [(str(row[0]), float(row[1])) for row in (latency_rows or [])
+              if len(row) >= 2 and not _is_missing(row[0]) and not _is_missing(row[1])]
+    if not usable:
+        return go.Figure().update_layout(
+            template="plotly_dark", title="Pipeline latency",
+            annotations=[{"text": "No latency measurements were returned.",
+                          "xref": "paper", "yref": "paper", "x": 0.5, "y": 0.5,
+                          "showarrow": False}], height=360)
+    fig = go.Figure(go.Bar(x=[v for _, v in usable], y=[k for k, _ in usable],
+                           orientation="h", marker_color="#38bdf8"))
+    fig.update_layout(template="plotly_dark", title="Measured pipeline latency",
+                      height=max(320, 45 * len(usable)), xaxis_title="Seconds",
+                      paper_bgcolor="#0b1020", plot_bgcolor="#0b1020")
+    return fig
+
+
+def _selected_evidence_details(selected_file, node_details):
+    """Show details for the selected retrieved file."""
+    if _is_missing(selected_file):
+        return ""
+    item = next((entry for entry in (node_details or [])
+                 if str(entry.get("file")) == str(selected_file)), None)
+    if item is None:
+        return ""
+    labels = [
+        ("File", "file"), ("Lines", "lines"), ("Similarity", "similarity"),
+        ("Freshness score", "freshness_score"), ("Age (hours)", "age_hours"),
+        ("Freshness status", "freshness_status"), ("Commit SHA", "commit_sha"),
+        ("Source URL", "source_url"),
+    ]
+    lines = ["### Selected evidence file"]
+    for label, key in labels:
+        value = item.get(key)
+        if _is_missing(value):
+            continue
+        safe_value = html.escape(str(value))
+        if key == "source_url" and str(value).startswith(("https://", "http://")):
+            safe_value = f"[{safe_value}]({safe_value})"
+        lines.append(f"- **{label}:** {safe_value}")
+    return "\n".join(lines)
 
 def _history_rows():
     summary = dashboard_summary()
 
-    return [
-        ["Runs recorded", summary["runs_recorded"]],
-        ["Success rate (%)", summary["success_rate_pct"]],
-        ["Failures", summary["failure_count"]],
-        ["Median end-to-end (s)", summary["median_end_to_end_seconds"]],
-        ["P95 end-to-end (s)", summary["p95_end_to_end_seconds"]],
-        ["Human reviews", summary["human_reviews"]],
-        ["Mean human quality rating (1-5)", summary["mean_human_quality_rating"]],
-        ["Human-verified grounded (%)", summary["human_grounded_pct"]],
-        ["Human-verified complete (%)", summary["human_complete_pct"]],
+    rows = [
+        ["Runs recorded", summary.get("runs_recorded")],
+        ["Success rate (%)", summary.get("success_rate_pct")],
+        ["Failures", summary.get("failure_count")],
+        ["Median end-to-end (s)", summary.get("median_end_to_end_seconds")],
+        ["P95 end-to-end (s)", summary.get("p95_end_to_end_seconds")],
+        ["Human reviews", summary.get("human_reviews")],
+        ["Mean human quality rating (1-5)", summary.get("mean_human_quality_rating")],
+        ["Human-verified grounded (%)", summary.get("human_grounded_pct")],
+        ["Human-verified complete (%)", summary.get("human_complete_pct")],
     ]
+    return [[label, _clean_cell(value)] for label, value in rows if not _is_missing(value)]
 
 
 # --------------------------------------------------
@@ -313,8 +636,9 @@ def ask(
         if not selected or "/" not in selected:
             return (
                 "Enter your PAT, discover repositories, and select a private repository.",
-                [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Repository selection required", None,
+                [], [], [], [], "", "", _history_rows(), "Repository selection required", None,
                 gr.update(visible=False),
+                go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
             )
         repo_key = f"https://github.com/{selected}"
     else:
@@ -322,22 +646,25 @@ def ask(
         if not repo_key:
             return (
                 "Please enter a public GitHub repository URL.",
-                [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Not run", private_approval,
+                [], [], [], [], "", "", _history_rows(), "Not run", private_approval,
                 gr.update(visible=False),
+                go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
             )
 
     if not question or not question.strip():
         return (
             "Please enter a question about the repository.",
-            [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Not run", private_approval,
+            [], [], [], [], "", "", _history_rows(), "Not run", private_approval,
             gr.update(visible=False),
+            go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
         )
 
     if visibility == "Private" and not (github_token and github_token.strip()):
         return (
             "A GitHub Personal Access Token is required for private repositories.",
-            [], [], [], [], "Metrics will appear after a successful analysis.", _history_rows(), "Authentication required", None,
+            [], [], [], [], "", "", _history_rows(), "Authentication required", None,
             gr.update(visible=False),
+            go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
         )
 
     if visibility == "Private":
@@ -357,9 +684,10 @@ def ask(
         ):
             return (
                 "Email approval is still required, has expired, or does not match this request. Check your email and approve the exact repository request before analyzing.",
-                [], [], [], [], "Metrics will appear after a successful analysis.",
-                _history_rows(), "Email approval required", None,
+                [], [], [], [], "",
+                "", _history_rows(), "Email approval required", None,
                 gr.update(visible=False),
+                go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
             )
 
     try:
@@ -416,7 +744,7 @@ def ask(
         latency_rows = [
             [key.replace("_", " ").title(), round(value, 4)]
             for key, value in latency_data.items()
-            if isinstance(value, (int, float))
+            if isinstance(value, (int, float)) and not _is_missing(value)
         ]
 
         # Convert commit timestamps to age in hours for display.
@@ -453,31 +781,49 @@ def ask(
                     age_hours = None
 
             freshness_display.append([
-                row[0],
-                age_hours,
-                row[2] if len(row) > 2 else None,
-                row[3] if len(row) > 3 else "unknown",
-                row[4] if len(row) > 4 else None,
+                _clean_cell(row[0]),
+                _clean_cell(age_hours),
+                _clean_cell(row[2] if len(row) > 2 else None),
+                _clean_cell(row[3] if len(row) > 3 else None),
+                _clean_cell(row[4] if len(row) > 4 else None),
             ])
 
-        status = (
-            f"Success · {result.get('retrieval_mode', 'unknown')} retrieval · "
-            f"{result.get('model', 'Qwen')}"
+        provenance_display = _normalise_provenance(provenance)
+        freshness_display = _normalise_freshness(freshness_display)
+        evidence_figure, evidence_nodes = _build_evidence_graph(
+            provenance_display, freshness_display
         )
+
+        status_parts = ["Success"]
+        retrieval_mode = result.get("retrieval_mode")
+        model_name = result.get("model")
+        if not _is_missing(retrieval_mode):
+            status_parts.append(f"{retrieval_mode} retrieval")
+        if not _is_missing(model_name):
+            status_parts.append(str(model_name))
+        status = " · ".join(status_parts)
 
         logger.info("Repository analysis completed successfully.")
 
         return (
             answer_text,
-            provenance,
+            provenance_display,
             freshness_display,
             latency_rows,
             _metric_rows(metrics),
             _metric_summary_markdown(metrics),
+            _results_overview_html(metrics),
             _history_rows(),
             status,
             None,
             gr.update(visible=True),
+            evidence_figure,
+            evidence_nodes,
+            gr.update(choices=[item["file"] for item in evidence_nodes], value=None),
+            _build_retrieval_chart(provenance),
+            _build_freshness_chart(freshness_display),
+            _build_latency_chart(latency_rows),
+            "",
         )
 
     except Exception as exc:
@@ -503,8 +849,9 @@ def ask(
 
         return (
             error_message,
-            [], [], [], [], "Metrics unavailable because this analysis failed.", _history_rows(), "Failed", None,
+            [], [], [], [], "", "", _history_rows(), "Failed", None,
             gr.update(visible=False),
+            go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
         )
 
 
@@ -625,16 +972,42 @@ def save_review(
 # --------------------------------------------------
 
 CSS = """
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&display=swap');
+
 .gradio-container {
     max-width: 1180px !important;
     margin: auto !important;
+    font-family: 'Inter', 'Segoe UI', Arial, sans-serif !important;
+}
+
+.gradio-container button,
+.gradio-container input,
+.gradio-container textarea,
+.gradio-container select {
+    font-family: 'Inter', 'Segoe UI', Arial, sans-serif !important;
 }
 
 #hero {
     padding: 22px 26px;
     border: 1px solid var(--border-color-primary);
     border-radius: 16px;
+    font-family: 'Inter', 'Segoe UI', Arial, sans-serif;
 }
+
+.ft-results-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+    gap: 12px;
+    margin: 12px 0 20px;
+}
+.ft-result-card {
+    background: var(--block-background-fill);
+    border: 1px solid var(--border-color-primary);
+    border-radius: 12px;
+    padding: 14px 16px;
+}
+.ft-result-label { color: var(--body-text-color-subdued); font-size: 0.85rem; }
+.ft-result-value { font-size: 1.35rem; font-weight: 650; margin-top: 5px; }
 """
 
 
@@ -703,7 +1076,7 @@ with gr.Blocks(
     verify_private_button = gr.Button(
         "Verify repository and email approval request", visible=False
     )
-    consent_notice = gr.Markdown(visible=True)
+    consent_notice = gr.Markdown(visible=False)
 
     question = gr.Textbox(
         label="Ask about the repository",
@@ -757,100 +1130,77 @@ with gr.Blocks(
         osv_report = gr.Markdown()
 
     with gr.Column(visible=False) as evaluation_panel:
+        gr.Markdown("## Repository Intelligence Explorer")
+        with gr.Tabs():
+            with gr.Tab("Overview"):
+                overview_cards = gr.HTML()
+                evidence_graph = gr.Plot(label="3D repository evidence graph")
+                graph_node_data = gr.State(value=[])
+                evidence_file_selector = gr.Dropdown(
+                    label="Inspect a retrieved file",
+                    choices=[],
+                    value=None,
+                    interactive=True,
+                )
+                selected_evidence = gr.Markdown()
+                metrics_summary = gr.Markdown()
+            with gr.Tab("Evidence & freshness"):
+                gr.Markdown("Explore the actual retrieved files, their similarity scores and available source freshness data.")
+                with gr.Row():
+                    retrieval_chart = gr.Plot(label="Retrieval ranking")
+                    freshness_chart = gr.Plot(label="Source freshness")
+                with gr.Accordion("Source provenance records", open=False):
+                    provenance = gr.Dataframe(
+                        headers=["File", "Lines", "Similarity", "Commit SHA", "Source URL"],
+                        interactive=False,
+                    )
+                with gr.Accordion("Freshness records", open=False):
+                    freshness = gr.Dataframe(
+                        headers=["File", "Age (hours)", "Freshness score", "Status", "Commit SHA"],
+                        interactive=False,
+                    )
+            with gr.Tab("Diagnostics"):
+                latency_chart = gr.Plot(label="Measured pipeline latency")
+                with gr.Accordion("Detailed measured metrics", open=False):
+                    evaluation = gr.Dataframe(
+                        headers=["Dimension", "Metric", "Measured value"],
+                        interactive=False,
+                    )
+                    gr.Markdown(
+                        "Only metrics produced by the current evaluation run are displayed. "
+                        "Similarity is a ranking proxy, not retrieval accuracy. Freshness describes source recency."
+                    )
+                with gr.Accordion("Latency measurements", open=False):
+                    latency = gr.Dataframe(headers=["Stage", "Seconds"], interactive=False)
+                with gr.Accordion("Historical reliability", open=False):
+                    history = gr.Dataframe(
+                        headers=["Metric", "Value"], value=_history_rows(), interactive=False
+                    )
+                with gr.Accordion("Human response-quality review", open=False):
+                    quality_rating = gr.Slider(
+                        minimum=1, maximum=5, step=1, value=3,
+                        label="Answer quality rating (1 = poor, 5 = excellent)",
+                    )
+                    grounded = gr.Checkbox(
+                        label="The answer's factual claims are supported by its cited evidence",
+                        value=False,
+                    )
+                    complete = gr.Checkbox(
+                        label="The answer sufficiently addresses the question", value=False
+                    )
+                    save_review_button = gr.Button("Save human evaluation")
+                    review_status = gr.Markdown()
+                    save_review_button.click(
+                        fn=save_review,
+                        inputs=[repo, visibility, private_repo, quality_rating, grounded, complete],
+                        outputs=[review_status, history],
+                    )
 
-        metrics_summary = gr.Markdown(
-        "Run an analysis to display evaluation metrics, freshness, and latency."
-        )    
-
-        with gr.Accordion("Source provenance", open=True):
-            provenance = gr.Dataframe(
-                headers=[
-                    "File",
-                    "Lines",
-                    "Similarity",
-                    "Commit SHA",
-                    "Source URL",
-                ],
-                interactive=False,
-            )
-
-        with gr.Accordion("Freshness details", open=True):
-            freshness = gr.Dataframe(
-                headers=[
-                    "File",
-                    "Age (hours)",
-                    "Freshness score",
-                    "Status",
-                    "Commit SHA",
-                ],
-                interactive=False,
-            )
-
-            gr.Markdown(
-                "**Interpretation:** Age in hours and the freshness score describe "
-                "source commit recency. They do not measure retrieval accuracy."
-            )
-
-        with gr.Accordion("Latency details", open=True):
-            latency = gr.Dataframe(
-                headers=["Stage", "Seconds"],
-                interactive=False,
-            )
-
-        with gr.Accordion("Detailed evaluation metrics", open=True):
-            evaluation = gr.Dataframe(
-                headers=["Dimension", "Metric", "Measured value"],
-                interactive=False,
-            )
-
-            gr.Markdown(
-                "**Metric interpretation:** Precision@5, Recall@5 and MRR require "
-                "expected relevant-file labels. Similarity is a ranking proxy, not "
-                "retrieval accuracy. Citation provenance checks validate source/line "
-                "references, but do not replace human answer-quality assessment."
-            )
-
-        with gr.Accordion("Historical reliability and latency", open=False):
-            history = gr.Dataframe(
-                headers=["Metric", "Value"],
-                value=_history_rows(),
-                interactive=False,
-            )
-
-        with gr.Accordion("Human response-quality review", open=False):
-            quality_rating = gr.Slider(
-                minimum=1,
-                maximum=5,
-                step=1,
-                value=3,
-                label="Answer quality rating (1 = poor, 5 = excellent)",
-            )
-
-            grounded = gr.Checkbox(
-                label="The answer's factual claims are supported by its cited evidence",
-                value=False,
-            )
-
-            complete = gr.Checkbox(
-                label="The answer sufficiently addresses the question",
-                value=False,
-            )
-
-            save_review_button = gr.Button("Save human evaluation")
-            review_status = gr.Markdown()
-
-            save_review_button.click(
-                fn=save_review,
-                inputs=[
-                    repo,
-                    visibility,
-                    private_repo,
-                    quality_rating,
-                    grounded,
-                    complete,
-                ],
-                outputs=[review_status, history],
-            )
+        evidence_file_selector.change(
+            fn=_selected_evidence_details,
+            inputs=[evidence_file_selector, graph_node_data],
+            outputs=[selected_evidence],
+        )
 
     clear.click(
         fn=lambda: gr.update(visible=False),
@@ -870,16 +1220,24 @@ with gr.Blocks(
     ]
 
     outputs = [
-    answer,
-    provenance,
-    freshness,
-    latency,
-    evaluation,
-    metrics_summary,
-    history,
-    status,
-    approved_private_context,
-    evaluation_panel,
+        answer,
+        provenance,
+        freshness,
+        latency,
+        evaluation,
+        metrics_summary,
+        overview_cards,
+        history,
+        status,
+        approved_private_context,
+        evaluation_panel,
+        evidence_graph,
+        graph_node_data,
+        evidence_file_selector,
+        retrieval_chart,
+        freshness_chart,
+        latency_chart,
+        selected_evidence,
     ]
 
     visibility.change(
@@ -901,7 +1259,7 @@ with gr.Blocks(
     )
     visibility.change(
         fn=invalidate_private_consent,
-        inputs=[],
+        inputs=[visibility],
         outputs=[approved_private_context, consent_notice],
     )
 
@@ -915,13 +1273,13 @@ with gr.Blocks(
     for component in (token, private_repo, question):
         component.change(
             fn=invalidate_private_consent,
-            inputs=[],
+            inputs=[visibility],
             outputs=[approved_private_context, consent_notice],
         )
 
     clear.click(
         fn=invalidate_private_consent,
-        inputs=[],
+        inputs=[visibility],
         outputs=[approved_private_context, consent_notice],
     )
 
