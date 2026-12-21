@@ -20,8 +20,10 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     GITHUB_MCP_BINARY_PATH=/usr/local/bin/github-mcp-server
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates libgomp1 \
+    && apt-get install -y --no-install-recommends git ca-certificates libgomp1 \
     && rm -rf /var/lib/apt/lists/*
+
+RUN git --version && which git    
 
 WORKDIR /app
 
