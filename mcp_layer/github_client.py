@@ -82,6 +82,7 @@ def _server_parameters(token: Optional[str] = None, public_oauth: bool = False):
     """
     env = os.environ.copy()
     env.pop("GITHUB_PERSONAL_ACCESS_TOKEN", None)
+    env.pop("GITHUB_PUBLIC_TOKEN", None)
 
     if public_oauth:
         port = settings.github_mcp_oauth_callback_port
@@ -670,11 +671,12 @@ class GitHubMCPClient:
                     "Private GitHub MCP retrieval failed. Check the application logs for the diagnostic reason."
                 ) from None
 
-        # Public repositories: keep the existing anonymous GitHub REST/raw
-        # HTTPS path as primary. Use Git CLI only if that path fails.
+        # Public repositories: use the configured token for GitHub REST API
+        # requests. Raw HTTPS downloads and the Git CLI fallback remain unchanged.
+        public_token = os.getenv("GITHUB_PUBLIC_TOKEN", "").strip() or None
         try:
             return await asyncio.to_thread(
-                _retrieve_public_sync, owner, repo, question or "", max_files
+                _retrieve_public_sync, owner, repo, question or "", max_files, public_token
             )
         except Exception as api_exc:
             api_detail = " ".join(str(api_exc).split())
@@ -1203,19 +1205,22 @@ def _retrieve_public_git_cli_sync(
         return files
 
 
-def _retrieve_public_sync(owner: str, repo: str, question: str, max_files: int):
+def _retrieve_public_sync(
+    owner: str, repo: str, question: str, max_files: int,
+    token: Optional[str] = None,
+):
     """
-    Anonymous public repository retrieval. This code path does not launch Docker,
-    initialize an MCP OAuth provider, or request any credential.
+    Public repository retrieval using an optional token for GitHub REST API calls.
+    Raw public file downloads remain unauthenticated.
     """
     base = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
-    repository = _github_json(base)
+    repository = _github_json(base, token=token)
     branch = repository.get("default_branch")
     if not branch:
         raise RuntimeError("GitHub did not provide a default branch.")
 
     tree_payload = _github_json(
-        f"{base}/git/trees/{quote(branch, safe='')}?recursive=1"
+        f"{base}/git/trees/{quote(branch, safe='')}?recursive=1", token=token
     )
     tree = tree_payload.get("tree", [])
     if not isinstance(tree, list):
@@ -1267,7 +1272,7 @@ def _retrieve_public_sync(owner: str, repo: str, question: str, max_files: int):
         if not content:
             return None
         return _attach_commit_metadata(
-            owner, repo, {"path": path, "content": content}
+            owner, repo, {"path": path, "content": content}, token=token
         )
 
     # Bound concurrent file downloads and per-file commit metadata requests.
