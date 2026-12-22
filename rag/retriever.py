@@ -21,7 +21,7 @@ def _bm25_scores(query, chunks):
     import re
     from collections import Counter
 
-    token_pattern = re.compile(r"[a-zA-Z_][a-zA-Z0-9_./:-]*|\\d+")
+    token_pattern = re.compile(r"[a-zA-Z_][a-zA-Z0-9_./:-]*|\d+")
     query_terms = token_pattern.findall(str(query).lower())
     documents = [
         token_pattern.findall(
