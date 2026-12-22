@@ -1,11 +1,13 @@
 
 import asyncio
 import logging
+import math
 import time
 from typing import TypedDict
 
 from langgraph.graph import StateGraph, END
 
+from config.settings import settings
 from security.input_validation import parse_github_repo_url
 from rag.cache import FileCache
 from mcp_layer.github_client import GitHubMCPClient as GitHubRepositoryClient
@@ -37,6 +39,30 @@ class FreshTrustState(TypedDict, total=False):
     task_type: str
 
 
+def _get_similarity_score(item):
+    """
+    Return a valid finite similarity score.
+
+    Prefer semantic_similarity, then fall back to legacy score fields.
+    Invalid or missing values are represented as 0.0.
+    """
+    for key in ("semantic_similarity", "rrf_score", "relevance_score"):
+        value = item.get(key)
+
+        if value is None:
+            continue
+
+        try:
+            score = float(value)
+        except (TypeError, ValueError, OverflowError):
+            continue
+
+        if math.isfinite(score):
+            return round(score, 6)
+
+    return 0.0
+
+
 def validate_node(state):
     owner, repo = parse_github_repo_url(state["repo_url"])
     visibility = state.get("visibility", "Public")
@@ -58,6 +84,7 @@ def validate_node(state):
 
 async def retrieve_node(state):
     start = time.perf_counter()
+
     visibility = state.get("visibility", "Public")
     token = get_request_secret() if visibility == "Private" else None
 
@@ -68,15 +95,20 @@ async def retrieve_node(state):
         client = GitHubRepositoryClient()
 
         files = await client.retrieve(
-            owner=state["owner"],
-            repo=state["repo"],
-            question=state["question"],
-            max_files=30,
-            visibility=visibility,
-            token=token,
-        )
+    owner=state["owner"],
+    repo=state["repo"],
+    question=state["question"],
+    max_files=30,
+    visibility=visibility,
+    token=token,
+    public_cache=cache if visibility == "Public" else None,
+)
 
-        mode = files[0].get("retrieval_source", "github_mcp")
+        mode = (
+            files[0].get("retrieval_source", "github_mcp")
+            if files
+            else "github_mcp"
+        )
 
         # Only public repository content may enter the shared persistent cache.
         if visibility == "Public":
@@ -169,14 +201,20 @@ def rank_node(state):
     )
 
     context_start = time.perf_counter()
-    context = refine_context(ranked)
+
+    # Use the configured context budget instead of the refiner's fallback.
+    context = refine_context(
+        ranked,
+        max_chars=settings.max_context_chars,
+    )
+
     context_seconds = time.perf_counter() - context_start
 
     latency = {
         **state.get("latency", {}),
         **metrics,
         "context_refinement_seconds": context_seconds,
-        # This wall-time measurement includes embedding/ranking and context refinement.
+        # This measurement includes ranking and context refinement.
         "retrieval_ranking_seconds": time.perf_counter() - start,
     }
 
@@ -196,8 +234,6 @@ def generate_node(state):
         task_type=task_type,
     )
 
-    from config.settings import settings
-
     return {
         "answer": answer,
         "task_type": task_type,
@@ -216,12 +252,12 @@ def format_node(state):
         [
             item["path"],
             f"{item['start_line']}-{item['end_line']}",
-            round(
-                float(item.get("rrf_score", item.get("relevance_score", 0.0))),
-                6,
-            ),
+            _get_similarity_score(item),
             item.get("commit_sha") or "unknown",
-            f"https://github.com/{state['owner']}/{state['repo']}/blob/HEAD/{item['path']}",
+            (
+                f"https://github.com/{state['owner']}/"
+                f"{state['repo']}/blob/HEAD/{item['path']}"
+            ),
         ]
         for item in ranked
     ]

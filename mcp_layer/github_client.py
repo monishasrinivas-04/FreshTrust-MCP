@@ -6,6 +6,7 @@ Private credentials are not persisted or logged.
 """
 from __future__ import annotations
 
+import time
 import asyncio
 import concurrent.futures
 import json
@@ -55,6 +56,15 @@ IGNORED_PARTS = {
 MAX_MANIFEST_BYTES = 5_000_000
 MAX_MANIFEST_DIRECTORIES = 200
 SCOPE_INPUT_PATTERN = re.compile(r"(?<!\S)(?:repo|org|user):", re.IGNORECASE)
+# Short-lived cache for public per-file commit metadata.
+# This is deliberately separate from the persistent file-content cache.
+_COMMIT_METADATA_CACHE = {}
+_COMMIT_METADATA_LOCK = threading.Lock()
+_COMMIT_METADATA_CACHE_MAX = 2048
+_COMMIT_METADATA_CACHE_TTL = max(
+    30,
+    min(getattr(settings, "cache_ttl_seconds", 300), 300),
+)
 
 
 class GitHubMCPAuthenticationRequired(RuntimeError):
@@ -803,6 +813,7 @@ class GitHubMCPClient:
         token: Optional[str] = None,
         manifests_only: bool = False,
         unretrieved: Optional[list] = None,
+        public_cache=None,
     ) -> List[Dict[str, Any]]:
         """Retrieve repository files.
 
@@ -869,10 +880,17 @@ class GitHubMCPClient:
         # requests. Raw HTTPS downloads and the Git CLI fallback remain unchanged.
         public_token = os.getenv("GITHUB_PUBLIC_TOKEN", "").strip() or None
         try:
-            return await asyncio.to_thread(
-                _retrieve_public_sync, owner, repo, question or "", max_files, public_token,
-                manifests_only, unretrieved,
-            )
+           return await asyncio.to_thread(
+    _retrieve_public_sync,
+    owner,
+    repo,
+    question or "",
+    max_files,
+    public_token,
+    manifests_only,
+    unretrieved,
+    public_cache,
+)
         except Exception as api_exc:
             api_detail = " ".join(str(api_exc).split())
             api_detail = re.sub(
@@ -1102,40 +1120,99 @@ def _get_repository_owner_email(token: str, repository_full_name: str) -> str:
     return _get_verified_pat_email(secret)
 
 
-def _latest_file_commit(owner: str, repo: str, path: str, token: Optional[str] = None):
+def _latest_file_commit(
+    owner: str,
+    repo: str,
+    path: str,
+    token: Optional[str] = None,
+):
     """
-    Return the latest commit SHA and committer timestamp affecting a file on
-    the repository's default branch. Metadata failures do not block retrieval.
+    Return the latest commit SHA and committer timestamp affecting a file.
+
+    Successful metadata responses are cached briefly to avoid repeated
+    per-file GitHub API requests during repository retrieval.
     """
-    base = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
+    cache_key = (owner.lower(), repo.lower(), path)
+
+    now = time.monotonic()
+
+    with _COMMIT_METADATA_LOCK:
+        cached = _COMMIT_METADATA_CACHE.get(cache_key)
+
+        if cached is not None:
+            cached_at, sha, timestamp = cached
+
+            if now - cached_at <= _COMMIT_METADATA_CACHE_TTL:
+                return sha, timestamp
+
+            _COMMIT_METADATA_CACHE.pop(cache_key, None)
+
+    base = (
+        f"https://api.github.com/repos/"
+        f"{quote(owner)}/{quote(repo)}"
+    )
     encoded_path = quote(path, safe="/")
     url = f"{base}/commits?path={encoded_path}&per_page=1"
+
     try:
         payload = _github_json(url, token=token)
+
         if not isinstance(payload, list) or not payload:
             return None, None
 
         latest = payload[0]
-        sha = latest.get("sha") if isinstance(latest, dict) else None
-        commit = latest.get("commit", {}) if isinstance(latest, dict) else {}
+
+        if not isinstance(latest, dict):
+            return None, None
+
+        sha = latest.get("sha")
+        commit = latest.get("commit") or {}
         committer = commit.get("committer") or {}
         author = commit.get("author") or {}
-        timestamp = committer.get("date") or author.get("date")
+
+        timestamp = (
+            committer.get("date")
+            or author.get("date")
+        )
+
+        # Cache only successful metadata responses.
+        if sha or timestamp:
+            with _COMMIT_METADATA_LOCK:
+                if len(_COMMIT_METADATA_CACHE) >= _COMMIT_METADATA_CACHE_MAX:
+                    oldest_key = next(iter(_COMMIT_METADATA_CACHE))
+                    _COMMIT_METADATA_CACHE.pop(oldest_key, None)
+
+                _COMMIT_METADATA_CACHE[cache_key] = (
+                    time.monotonic(),
+                    sha,
+                    timestamp,
+                )
+
         return sha, timestamp
+
     except Exception:
-        # Keep the file usable, but let the UI correctly report freshness as unknown.
+        # Metadata failures must not prevent file retrieval.
         return None, None
 
 
-def _attach_commit_metadata(owner: str, repo: str, file_item: Dict[str, Any],
-                            token: Optional[str] = None) -> Dict[str, Any]:
-    sha, timestamp = _latest_file_commit(owner, repo, file_item["path"], token)
+def _attach_commit_metadata(
+    owner: str,
+    repo: str,
+    file_item: Dict[str, Any],
+    token: Optional[str] = None,
+) -> Dict[str, Any]:
+    sha, timestamp = _latest_file_commit(
+        owner,
+        repo,
+        file_item["path"],
+        token,
+    )
+
     return {
         **file_item,
         "commit_sha": sha,
         "commit_timestamp": timestamp,
     }
-
 
 def _github_raw_text(
     url: str,
@@ -1421,7 +1498,7 @@ def _retrieve_public_git_cli_sync(
                     _not_retrieved(unretrieved, path, "Manifest could not be read.")
                 continue
 
-            if not content:
+            if not content and not manifests_only:
                 continue
 
             files.append(
@@ -1448,92 +1525,181 @@ def _retrieve_public_git_cli_sync(
 
 
 def _retrieve_public_sync(
-    owner: str, repo: str, question: str, max_files: int,
+    owner: str,
+    repo: str,
+    question: str,
+    max_files: int,
     token: Optional[str] = None,
     manifests_only: bool = False,
     unretrieved: Optional[list] = None,
+    public_cache=None,
 ):
     """
-    Public repository retrieval using an optional token for GitHub REST API calls.
+    Retrieve files from a public GitHub repository.
+
+    The Git tree blob SHA is used to validate cached file content.
     Raw public file downloads remain unauthenticated.
+
+    Manifest-only retrieval deliberately bypasses the normal content cache
+    because dependency scanning requires complete, untruncated file content.
     """
-    base = f"https://api.github.com/repos/{quote(owner)}/{quote(repo)}"
+    base = (
+        f"https://api.github.com/repos/"
+        f"{quote(owner)}/{quote(repo)}"
+    )
+
     repository = _github_json(base, token=token)
     branch = repository.get("default_branch")
+
     if not branch:
         raise RuntimeError("GitHub did not provide a default branch.")
 
     tree_payload = _github_json(
-        f"{base}/git/trees/{quote(branch, safe='')}?recursive=1", token=token
+        f"{base}/git/trees/{quote(branch, safe='')}?recursive=1",
+        token=token,
     )
+
     tree = tree_payload.get("tree", [])
+
     if not isinstance(tree, list):
         raise RuntimeError("GitHub returned an invalid repository tree.")
 
     question_terms = {
-        term.lower() for term in re.findall(r"[A-Za-z0-9_]{3,}", question or "")
+        term.lower()
+        for term in re.findall(r"[A-Za-z0-9_]{3,}", question or "")
     }
+
     candidates = []
+
     for item in tree:
-        if item.get("type") != "blob":
+        if not isinstance(item, dict) or item.get("type") != "blob":
             continue
+
         path = item.get("path", "")
+        blob_sha = item.get("sha")
+
         if not isinstance(path, str) or not path:
             continue
-        if any(part.lower() in IGNORED_PARTS for part in path.split("/")):
-            continue
-        suffix = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
-        manifest_name = path.rsplit("/", 1)[-1].lower()
-        if (
-            is_supported_manifest(path) if manifests_only
-            else suffix in SUPPORTED_SUFFIXES or manifest_name in {"pipfile.lock", "poetry.lock"}
+
+        if any(
+            part.lower() in IGNORED_PARTS
+            for part in path.split("/")
         ):
-            candidates.append(path)
+            continue
+
+        suffix = (
+            "." + path.rsplit(".", 1)[-1].lower()
+            if "." in path
+            else ""
+        )
+
+        manifest_name = path.rsplit("/", 1)[-1].lower()
+
+        supported = (
+            is_supported_manifest(path)
+            if manifests_only
+            else (
+                suffix in SUPPORTED_SUFFIXES
+                or manifest_name in {"pipfile.lock", "poetry.lock"}
+            )
+        )
+
+        if supported:
+            candidates.append((path, blob_sha))
 
     if manifests_only and tree_payload.get("truncated"):
-        _not_retrieved(unretrieved, "(repository tree)", "GitHub truncated the file listing.")
+        _not_retrieved(
+            unretrieved,
+            "(repository tree)",
+            "GitHub truncated the file listing.",
+        )
 
     if not candidates and manifests_only:
         return []
 
     if not candidates:
-        raise RuntimeError(f"No supported source files were found in {owner}/{repo}.")
+        raise RuntimeError(
+            f"No supported source files were found in {owner}/{repo}."
+        )
 
     ranked_paths = []
-    for path in candidates:
-        lower = path.lower()
-        score = sum(1 for term in question_terms if term in lower)
-        if lower in {"readme.md", "pyproject.toml", "requirements.txt", "pipfile.lock", "poetry.lock", "package.json"}:
-            score += 5
-        elif lower.endswith(("/readme.md", "/main.py", "/app.py")):
-            score += 3
-        ranked_paths.append((score, path))
 
-    ranked_paths.sort(key=lambda item: (-item[0], item[1].count("/"), item[1].lower()))
-    selected_paths = [path for _, path in ranked_paths[:max_files]]
+    for path, blob_sha in candidates:
+        lower = path.lower()
+
+        score = sum(
+            1 for term in question_terms
+            if term in lower
+        )
+
+        if lower in {
+            "readme.md",
+            "pyproject.toml",
+            "requirements.txt",
+            "pipfile.lock",
+            "poetry.lock",
+            "package.json",
+        }:
+            score += 5
+
+        elif lower.endswith((
+            "/readme.md",
+            "/main.py",
+            "/app.py",
+        )):
+            score += 3
+
+        ranked_paths.append((score, path, blob_sha))
+
+    ranked_paths.sort(
+        key=lambda item: (
+            -item[0],
+            item[1].count("/"),
+            item[1].lower(),
+        )
+    )
+
+    selected_files = [
+        (path, blob_sha)
+        for _, path, blob_sha in ranked_paths[:max_files]
+    ]
+
     if manifests_only:
-        for _, path in ranked_paths[max_files:]:
-            _not_retrieved(unretrieved, path, "Manifest file-count limit reached.")
+        for _, path, _ in ranked_paths[max_files:]:
+            _not_retrieved(
+                unretrieved,
+                path,
+                "Manifest file-count limit reached.",
+            )
 
     raw_root = (
-        f"https://raw.githubusercontent.com/{quote(owner)}/{quote(repo)}/"
+        f"https://raw.githubusercontent.com/"
+        f"{quote(owner)}/{quote(repo)}/"
         f"{quote(branch, safe='')}"
     )
 
-    def fetch(path):
-        encoded_path = "/".join(
-            quote(part, safe="")
-            for part in path.split("/")
-        )
-        url = f"{raw_root}/{encoded_path}"
+    repo_key = f"{owner}/{repo}"
 
+    def fetch(selected):
+        path, blob_sha = selected
+
+        # Manifest scanning requires complete content, so do not use
+        # the normal source-file cache for this retrieval mode.
         if manifests_only:
+            encoded_path = "/".join(
+                quote(part, safe="")
+                for part in path.split("/")
+            )
+
+            url = f"{raw_root}/{encoded_path}"
+
             try:
                 content = _github_raw_text(
                     url,
                     MAX_MANIFEST_BYTES,
                     raise_on_404=True,
                 )
+
             except FileNotFoundError:
                 _not_retrieved(
                     unretrieved,
@@ -1555,13 +1721,61 @@ def _retrieve_public_sync(
                 "content": content.strip(),
             }
 
+        # A blob SHA identifies the exact file content revision.
+        # Reuse cached content only when that SHA matches.
+        cached_item = None
+
+        if (
+            public_cache is not None
+            and isinstance(blob_sha, str)
+            and blob_sha
+        ):
+            try:
+                cached_item = public_cache.get(
+                    repo_key,
+                    path,
+                    revision=blob_sha,
+                )
+            except Exception:
+                log.warning(
+                    "Public file cache read failed for %s/%s:%s.",
+                    owner,
+                    repo,
+                    path,
+                    exc_info=True,
+                )
+
+        if cached_item is not None:
+            content = cached_item.get("content", "")
+
+            if isinstance(content, str) and content.strip():
+                file_item = {
+                    "path": path,
+                    "content": content,
+                }
+
+                return _attach_commit_metadata(
+                    owner,
+                    repo,
+                    file_item,
+                    token=token,
+                )
+
+        # Cache miss or changed blob SHA: download the current file.
+        encoded_path = "/".join(
+            quote(part, safe="")
+            for part in path.split("/")
+        )
+
+        url = f"{raw_root}/{encoded_path}"
+
         content = _github_raw_text(url)
         content = (content[:settings.max_file_chars] or "").strip()
 
         if not content:
             return None
 
-        return _attach_commit_metadata(
+        file_item = _attach_commit_metadata(
             owner,
             repo,
             {
@@ -1571,11 +1785,47 @@ def _retrieve_public_sync(
             token=token,
         )
 
-    # Bound concurrent file downloads and per-file commit metadata requests.
-    with ThreadPoolExecutor(max_workers=min(6, max(1, len(selected_paths)))) as pool:
-        files = [item for item in pool.map(fetch, selected_paths) if item]
+        # Store content under its Git tree blob SHA, not its commit SHA.
+        if (
+            public_cache is not None
+            and isinstance(blob_sha, str)
+            and blob_sha
+        ):
+            try:
+                public_cache.put(
+                    repo_key,
+                    path,
+                    content,
+                    revision=blob_sha,
+                    commit_sha=file_item.get("commit_sha"),
+                    commit_timestamp=file_item.get("commit_timestamp"),
+                )
+
+            except Exception:
+                log.warning(
+                    "Public file cache write failed for %s/%s:%s.",
+                    owner,
+                    repo,
+                    path,
+                    exc_info=True,
+                )
+
+        return file_item
+
+    # Bound concurrent file downloads and metadata lookups.
+    with ThreadPoolExecutor(
+        max_workers=min(6, max(1, len(selected_files)))
+    ) as pool:
+        files = [
+            item
+            for item in pool.map(fetch, selected_files)
+            if item
+        ]
 
     if not files and not manifests_only:
-        raise RuntimeError(f"No readable files could be retrieved from public repository {owner}/{repo}.")
-    return files
+        raise RuntimeError(
+            f"No readable files could be retrieved from public "
+            f"repository {owner}/{repo}."
+        )
 
+    return files
