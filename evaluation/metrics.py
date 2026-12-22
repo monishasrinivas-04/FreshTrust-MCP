@@ -181,6 +181,7 @@ def _unique_freshness_rows(rows):
 # RUN METRICS
 # --------------------------------------------------
 
+
 def calculate_run_metrics(
     *,
     answer: str,
@@ -196,7 +197,6 @@ def calculate_run_metrics(
     provenance_rows = [
         row for row in (provenance or []) if row
     ]
-
     retrieved_chunk_paths = [
         _normal_path(row[0])
         for row in provenance_rows
@@ -220,12 +220,12 @@ def calculate_run_metrics(
     )
 
     labelled = bool(expected)
-
     retrieved_relevant = [
         path for path in top_files if path in expected
     ]
 
-    retrieval_denominator = min(k, len(top_files))
+    precision_key = f"precision_at_{k}"
+    recall_key = f"recall_at_{k}"
 
     retrieval = {
         "retrieved_chunks": len(retrieved_chunk_paths),
@@ -242,20 +242,19 @@ def calculate_run_metrics(
         "labelled_evaluation": labelled,
         "evaluation_unit": "unique_repository_files",
         "evaluation_cutoff": k,
-        "precision_at_5": None,
-        "recall_at_5": None,
+        precision_key: None,
+        recall_key: None,
         "mrr": None,
     }
 
     if labelled:
-        retrieval["precision_at_5"] = (
-            round(
-                len(retrieved_relevant) / retrieval_denominator,
-                4,
-            ) if retrieval_denominator else 0.0
+        # Precision@K uses K as the denominator, even when fewer than
+        # K unique files were retrieved.
+        retrieval[precision_key] = round(
+            len(retrieved_relevant) / k, 4
         )
 
-        retrieval["recall_at_5"] = round(
+        retrieval[recall_key] = round(
             len(set(retrieved_relevant)) / len(expected), 4
         )
 

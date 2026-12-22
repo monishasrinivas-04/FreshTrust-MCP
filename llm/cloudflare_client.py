@@ -1,4 +1,6 @@
+
 """Cloudflare Workers AI client with bounded, adaptive generation retries."""
+
 import json
 import logging
 import time
@@ -43,11 +45,10 @@ def _extract_text(content):
 
 def _post_with_one_adaptive_retry(url, headers, payload):
     """Retry once on transient server timeout with a smaller generation request."""
-    attempts = []
+    total_started = time.perf_counter()
     current_payload = dict(payload)
 
     for attempt in range(2):
-        started = time.perf_counter()
         try:
             response = requests.post(
                 url,
@@ -55,9 +56,8 @@ def _post_with_one_adaptive_retry(url, headers, payload):
                 json=current_payload,
                 timeout=REQUEST_TIMEOUT,
             )
+
         except requests.Timeout:
-            elapsed = time.perf_counter() - started
-            attempts.append(elapsed)
             if attempt == 0:
                 logger.warning(
                     "Cloudflare request timed out; retrying once with a smaller prompt."
@@ -65,17 +65,16 @@ def _post_with_one_adaptive_retry(url, headers, payload):
                 current_payload = _smaller_payload(current_payload)
                 time.sleep(2)
                 continue
+
             raise InferenceUnavailable(
                 "Cloudflare inference timed out twice. Reduce repository evidence "
                 "or retry later."
             ) from None
+
         except requests.RequestException:
             raise InferenceUnavailable(
                 "Cloudflare inference endpoint is unreachable. Check network connectivity."
             ) from None
-
-        elapsed = time.perf_counter() - started
-        attempts.append(elapsed)
 
         if response.status_code in RETRYABLE_STATUS_CODES and attempt == 0:
             logger.warning(
@@ -86,7 +85,9 @@ def _post_with_one_adaptive_retry(url, headers, payload):
             time.sleep(2)
             continue
 
-        return response, sum(attempts), attempt + 1
+        # Measure total wall time, including all requests and retry delays.
+        elapsed = time.perf_counter() - total_started
+        return response, elapsed, attempt + 1
 
     raise InferenceUnavailable("Cloudflare inference did not return a response.")
 
@@ -133,6 +134,7 @@ def _smaller_payload(payload):
     reduced["messages"] = messages
     current_limit = int(reduced.get("max_completion_tokens", 2048))
     reduced["max_completion_tokens"] = max(1024, current_limit // 2)
+
     return reduced
 
 
@@ -151,6 +153,7 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
         "https://api.cloudflare.com/client/v4/accounts/"
         f"{settings.cloudflare_account_id}/ai/v1/chat/completions"
     )
+
     headers = {
         "Authorization": f"Bearer {settings.cloudflare_api_token}",
         "Content-Type": "application/json",
@@ -183,13 +186,18 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
             "Cloudflare inference is unauthorized or unavailable. "
             "Check token permissions and account configuration."
         )
+
     if response.status_code == 429:
         raise InferenceUnavailable(
             "Cloudflare rate limit or quota reached. Retry after the limit resets."
         )
+
     if not response.ok:
-        logger.error("Cloudflare returned HTTP %s after %s attempt(s).",
-                     response.status_code, attempts)
+        logger.error(
+            "Cloudflare returned HTTP %s after %s attempt(s).",
+            response.status_code,
+            attempts,
+        )
         raise InferenceUnavailable(
             f"Cloudflare inference returned HTTP {response.status_code} "
             f"after {attempts} attempt(s)."
@@ -201,12 +209,19 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
         raise InferenceUnavailable("Cloudflare returned invalid JSON.") from None
 
     choices = data.get("choices") or []
+
     if not choices or not isinstance(choices[0], dict):
         raise InferenceUnavailable("Cloudflare returned no completion choices.")
 
     choice = choices[0]
     message = choice.get("message") or {}
-    answer = _extract_text(message.get("content")) if isinstance(message, dict) else ""
+
+    answer = (
+        _extract_text(message.get("content"))
+        if isinstance(message, dict)
+        else ""
+    )
+
     finish_reason = choice.get("finish_reason")
     usage = data.get("usage") or {}
 
@@ -229,6 +244,7 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
                 "Qwen reached its completion-token limit without returning final text. "
                 "The request may require a smaller task or shorter evidence."
             )
+
         raise InferenceUnavailable(
             "Cloudflare returned an empty answer. Check the model response and finish reason."
         )
@@ -236,4 +252,5 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
     # Apply the existing secret redaction to model output as a final
     # safeguard. This is defense in depth, not a substitute for secret isolation.
     safe_answer = redact(answer.strip())
+
     return safe_answer, elapsed

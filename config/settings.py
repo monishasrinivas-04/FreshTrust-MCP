@@ -44,8 +44,7 @@ class Settings:
     max_files: int = int(os.getenv("MAX_FILES", "6"))
     max_file_chars: int = int(os.getenv("MAX_FILE_CHARS", "100000"))
     max_context_chars: int = int(os.getenv("MAX_CONTEXT_CHARS", "18000"))
-    semantic_weight: float = float(os.getenv("SEMANTIC_WEIGHT", "0.75"))
-    freshness_weight: float = float(os.getenv("FRESHNESS_WEIGHT", "0.25"))
-
+    semantic_weight: float = float(os.getenv("SEMANTIC_WEIGHT", "0.90"))
+    freshness_weight: float = float(os.getenv("FRESHNESS_WEIGHT", "0.10"))
 
 settings = Settings()

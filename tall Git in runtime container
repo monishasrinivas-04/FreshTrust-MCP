@@ -1,0 +1,1300 @@
+[1mdiff --git a/agents/dependency_scan.py b/agents/dependency_scan.py[m
+[1mindex 6033f78..7886c5f 100644[m
+[1m--- a/agents/dependency_scan.py[m
+[1m+++ b/agents/dependency_scan.py[m
+[36m@@ -11,7 +11,8 @@[m [mfrom security.request_secret import encrypted_request_secret, get_request_secret[m
+ [m
+ MANIFEST_SEARCH = ([m
+     "filename:requirements.txt OR filename:pyproject.toml OR "[m
+[31m-    "filename:Pipfile.lock OR filename:poetry.lock"[m
+[32m+[m[32m    "filename:Pipfile.lock OR filename:poetry.lock OR "[m
+[32m+[m[32m    "filename:uv.lock OR filename:pdm.lock OR filename:pylock.toml OR filename:pylock.*.toml"[m
+ )[m
+ [m
+ [m
+[36m@@ -46,7 +47,8 @@[m [mdef run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:[m
+     if not parsed["manifests"]:[m
+         raise RuntimeError([m
+             "No supported dependency manifest was found. Supported files are "[m
+[31m-            "requirements.txt, pyproject.toml, Pipfile.lock, and poetry.lock."[m
+[32m+[m[32m            "requirements.txt, pyproject.toml, Pipfile.lock, poetry.lock, "[m
+[32m+[m[32m            "uv.lock, pdm.lock, and pylock.toml."[m
+         )[m
+ [m
+     scan = OSVClient().scan(parsed["packages"]) if parsed["packages"] else {[m
+[36m@@ -63,4 +65,4 @@[m [mdef run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:[m
+         "packages": parsed["packages"],[m
+         "skipped": parsed["skipped"],[m
+         "scan": scan,[m
+[31m-    }[m
+[32m+[m[32m    }[m
+\ No newline at end of file[m
+[1mdiff --git a/agents/osv_report.py b/agents/osv_report.py[m
+[1mindex b7fcd3d..3f0a646 100644[m
+[1m--- a/agents/osv_report.py[m
+[1m+++ b/agents/osv_report.py[m
+[36m@@ -1,177 +1,324 @@[m
+[31m-"""Human-readable formatting for FreshTrust-MCP OSV dependency scan results."""[m
+[32m+[m
+[32m+[m[32m"""Formatting helpers for OSV dependency assessment reports."""[m
+ from __future__ import annotations[m
+ [m
+[31m-from collections import Counter, defaultdict[m
+[31m-from typing import Any[m
+ [m
+[32m+[m[32mdef _osv_fixed_versions(advisory: dict) -> list[str]:[m
+[32m+[m[32m    """Extract fixed versions safely from OSV advisory data."""[m
+[32m+[m[32m    fixed = set()[m
+[32m+[m
+[32m+[m[32m    if not isinstance(advisory, dict):[m
+[32m+[m[32m        return [][m
+[32m+[m
+[32m+[m[32m    affected_items = advisory.get("affected", [])[m
+[32m+[m[32m    if not isinstance(affected_items, list):[m
+[32m+[m[32m        return [][m
+ [m
+[31m-def _osv_fixed_versions(advisory: dict[str, Any]) -> list[str]:[m
+[31m-    fixed: set[str] = set()[m
+[31m-    for affected in advisory.get("affected", []) or []:[m
+[32m+[m[32m    for affected in affected_items:[m
+         if not isinstance(affected, dict):[m
+             continue[m
+[31m-        for version_range in affected.get("ranges", []) or []:[m
+[32m+[m
+[32m+[m[32m        ranges = affected.get("ranges", [])[m
+[32m+[m[32m        if not isinstance(ranges, list):[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        for version_range in ranges:[m
+             if not isinstance(version_range, dict):[m
+                 continue[m
+[31m-            for event in version_range.get("events", []) or []:[m
+[32m+[m
+[32m+[m[32m            events = version_range.get("events", [])[m
+[32m+[m[32m            if not isinstance(events, list):[m
+[32m+[m[32m                continue[m
+[32m+[m
+[32m+[m[32m            for event in events:[m
+                 if isinstance(event, dict) and event.get("fixed"):[m
+                     fixed.add(str(event["fixed"]))[m
+[32m+[m
+     return sorted(fixed)[m
+ [m
+ [m
+[31m-def _unique_findings(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:[m
+[31m-    """Deduplicate package/advisory records before counting and displaying them."""[m
+[31m-    unique: dict[tuple[str, str, str, str], dict[str, Any]] = {}[m
+[31m-    for item in findings:[m
+[31m-        if not isinstance(item, dict):[m
+[32m+[m[32mdef format_osv_report(result: dict) -> str:[m
+[32m+[m[32m    """Render OSV findings and distinguish full from partial assessment."""[m
+[32m+[m
+[32m+[m[32m    if not isinstance(result, dict):[m
+[32m+[m[32m        result = {}[m
+[32m+[m
+[32m+[m[32m    scan = result.get("scan", {})[m
+[32m+[m[32m    if not isinstance(scan, dict):[m
+[32m+[m[32m        scan = {}[m
+[32m+[m
+[32m+[m[32m    findings = scan.get("findings", [])[m
+[32m+[m[32m    if not isinstance(findings, list):[m
+[32m+[m[32m        findings = [][m
+[32m+[m
+[32m+[m[32m    packages = result.get("packages", [])[m
+[32m+[m[32m    if not isinstance(packages, list):[m
+[32m+[m[32m        packages = [][m
+[32m+[m
+[32m+[m[32m    skipped = result.get("skipped", [])[m
+[32m+[m[32m    if not isinstance(skipped, list):[m
+[32m+[m[32m        skipped = [][m
+[32m+[m
+[32m+[m[32m    manifests = result.get("manifests", [])[m
+[32m+[m[32m    if not isinstance(manifests, list):[m
+[32m+[m[32m        manifests = [][m
+[32m+[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        checked = max(0, int(scan.get("checked", 0) or 0))[m
+[32m+[m[32m    except (TypeError, ValueError):[m
+[32m+[m[32m        checked = 0[m
+[32m+[m
+[32m+[m[32m    # Ignore malformed records rather than allowing the report to crash.[m
+[32m+[m[32m    valid_packages = [[m
+[32m+[m[32m        item for item in packages if isinstance(item, dict)[m
+[32m+[m[32m    ][m
+[32m+[m[32m    valid_skipped = [[m
+[32m+[m[32m        item for item in skipped if isinstance(item, dict)[m
+[32m+[m[32m    ][m
+[32m+[m[32m    valid_findings = [[m
+[32m+[m[32m        item for item in findings if isinstance(item, dict)[m
+[32m+[m[32m    ][m
+[32m+[m
+[32m+[m[32m    package_count = len(valid_packages)[m
+[32m+[m[32m    skipped_count = len(valid_skipped)[m
+[32m+[m
+[32m+[m[32m    # Packages are already deduplicated by the dependency parser.[m
+[32m+[m[32m    total_entries = package_count + skipped_count[m
+[32m+[m
+[32m+[m[32m    # Coverage represents successfully checked unique packages relative[m
+[32m+[m[32m    # to all identified queryable and skipped dependency entries.[m
+[32m+[m[32m    checked_for_coverage = min(checked, package_count)[m
+[32m+[m
+[32m+[m[32m    coverage = ([m
+[32m+[m[32m        checked_for_coverage / total_entries * 100.0[m
+[32m+[m[32m        if total_entries[m
+[32m+[m[32m        else 0.0[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m[32m    vulnerable_packages = set()[m
+[32m+[m[32m    distinct_records = set()[m
+[32m+[m
+[32m+[m[32m    for item in valid_findings:[m
+[32m+[m[32m        ecosystem = item.get("ecosystem")[m
+[32m+[m[32m        package = item.get("package")[m
+[32m+[m[32m        version = item.get("version")[m
+[32m+[m
+[32m+[m[32m        if not all((ecosystem, package, version)):[m
+             continue[m
+[31m-        advisory = item.get("advisory") or {}[m
+[31m-        key = ([m
+[31m-            str(item.get("ecosystem", "Unknown")),[m
+[31m-            str(item.get("package", "unknown")),[m
+[31m-            str(item.get("version", "unknown")),[m
+[31m-            str(advisory.get("id") or "Unknown ID"),[m
+[31m-        )[m
+[31m-        unique.setdefault(key, item)[m
+[31m-    return list(unique.values())[m
+[31m-[m
+[31m-[m
+[31m-def _skipped_summary(skipped: list[dict[str, Any]]) -> list[str]:[m
+[31m-    """Group skipped manifest entries by reason and show a small useful sample."""[m
+[31m-    grouped: dict[str, list[dict[str, Any]]] = defaultdict(list)[m
+[31m-    for item in skipped:[m
+[31m-        if isinstance(item, dict):[m
+[31m-            reason = str(item.get("reason") or "Reason not provided")[m
+[31m-            grouped[reason].append(item)[m
+[31m-[m
+[31m-    lines = ["", "### Dependencies not checked", f"**Skipped entries:** {len(skipped)}"][m
+[31m-    for reason, entries in sorted(grouped.items(), key=lambda pair: (-len(pair[1]), pair[0])):[m
+[31m-        lines.append(f"- **{len(entries)} {'entry' if len(entries) == 1 else 'entries'} — {reason}**")[m
+[31m-        manifests = Counter([m
+[31m-            str(entry.get("manifest"))[m
+[31m-            for entry in entries[m
+[31m-            if entry.get("manifest")[m
+[32m+[m
+[32m+[m[32m        package_key = ([m
+[32m+[m[32m            str(ecosystem),[m
+[32m+[m[32m            str(package),[m
+[32m+[m[32m            str(version),[m
+         )[m
+[31m-        if manifests:[m
+[31m-            manifest_text = ", ".join([m
+[31m-                f"`{name}` ({count})" for name, count in sorted(manifests.items())[m
+[31m-            )[m
+[31m-            lines.append(f"  - Manifest(s): {manifest_text}")[m
+[31m-        samples = list(dict.fromkeys([m
+[31m-            str(entry.get("dependency", "unknown"))[m
+[31m-            for entry in entries[m
+[31m-            if entry.get("dependency")[m
+[31m-        ))[m
+[31m-        if samples:[m
+[31m-            shown = samples[:5][m
+[31m-            suffix = f"; and {len(samples) - 5} more" if len(samples) > 5 else ""[m
+[31m-            lines.append(f"  - Examples: {', '.join(f'`{name}`' for name in shown)}{suffix}")[m
+[31m-    return lines[m
+[31m-[m
+[31m-[m
+[31m-def format_osv_report(result: dict[str, Any]) -> str:[m
+[31m-    """Format scan output with counts and interpretation grounded in scan data."""[m
+[31m-    scan = result.get("scan") or {}[m
+[31m-    findings = _unique_findings(scan.get("findings", []) or [])[m
+[31m-    checked = max(0, int(scan.get("checked", 0) or 0))[m
+[31m-    manifests = result.get("manifests", []) or [][m
+[31m-    skipped = result.get("skipped", []) or [][m
+[31m-[m
+[31m-    packages_with_findings = {[m
+[31m-        ([m
+[31m-            str(item.get("ecosystem", "Unknown")),[m
+[31m-            str(item.get("package", "unknown")),[m
+[31m-            str(item.get("version", "unknown")),[m
+[32m+[m[32m        vulnerable_packages.add(package_key)[m
+[32m+[m
+[32m+[m[32m        advisory = item.get("advisory", {})[m
+[32m+[m[32m        if not isinstance(advisory, dict):[m
+[32m+[m[32m            advisory = {}[m
+[32m+[m
+[32m+[m[32m        distinct_records.add([m
+[32m+[m[32m            (*package_key, advisory.get("id") or "Unknown ID")[m
+         )[m
+[31m-        for item in findings[m
+[31m-    }[m
+[31m-    packages_without_findings = max(0, checked - len(packages_with_findings))[m
+[32m+[m
+[32m+[m[32m    no_match = max([m
+[32m+[m[32m        0,[m
+[32m+[m[32m        checked_for_coverage - len(vulnerable_packages),[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m[32m    # A scan is complete only if every unique package was checked[m
+[32m+[m[32m    # and no dependencies were skipped.[m
+[32m+[m[32m    if total_entries == 0:[m
+[32m+[m[32m        assessment = "No dependencies identified"[m
+[32m+[m[32m    elif skipped_count == 0 and checked == package_count:[m
+[32m+[m[32m        assessment = "Complete"[m
+[32m+[m[32m    else:[m
+[32m+[m[32m        assessment = "Partial"[m
+[32m+[m
+[32m+[m[32m    repository = result.get("repository", "Unknown repository")[m
+ [m
+     lines = [[m
+         "## OSV dependency vulnerability report",[m
+[31m-        f"**Repository:** `{result.get('repository', 'Unknown repository')}`",[m
+[32m+[m[32m        f"**Repository:** `{repository}`",[m
+[32m+[m[32m        f"**Assessment status:** **{assessment}**",[m
+         "",[m
+         f"- **Dependency manifests retrieved:** {len(manifests)}",[m
+[32m+[m[32m        f"- **Dependency entries identified:** {total_entries}",[m
+         f"- **Exact package versions checked:** {checked}",[m
+[31m-        f"- **Packages with OSV findings:** {len(packages_with_findings)}",[m
+[31m-        f"- **Packages with no matching OSV finding:** {packages_without_findings}",[m
+[31m-        f"- **Distinct package/advisory records:** {len(findings)}",[m
+[31m-        f"- **Dependency entries skipped:** {len(skipped)}",[m
+[32m+[m[32m        f"- **Assessment coverage:** {coverage:.1f}%",[m
+[32m+[m[32m        f"- **Packages with OSV findings:** {len(vulnerable_packages)}",[m
+[32m+[m[32m        f"- **Packages with no matching OSV finding:** {no_match}",[m
+[32m+[m[32m        f"- **Distinct package/advisory records:** {len(distinct_records)}",[m
+[32m+[m[32m        f"- **Dependency entries skipped:** {skipped_count}",[m
+[32m+[m[32m        "",[m
+[32m+[m[32m        "### Dependency manifests",[m
+     ][m
+ [m
+[31m-    if checked:[m
+[31m-        interpretation = ([m
+[31m-            f"OSV checked {checked} exact package version(s) from "[m
+[31m-            f"{len(manifests)} retrieved manifest(s). It returned "[m
+[31m-            f"{len(findings)} distinct package/advisory record(s) affecting "[m
+[31m-            f"{len(packages_with_findings)} package version(s). No matching OSV "[m
+[31m-            f"record was returned for {packages_without_findings} checked "[m
+[31m-            f"package version(s)."[m
+[31m-        )[m
+[31m-        if skipped:[m
+[31m-            interpretation += ([m
+[31m-                f" Another {len(skipped)} dependency entr(y/ies) could not be "[m
+[31m-                "queried and are not included in the checked count."[m
+[31m-            )[m
+[31m-        lines.extend(["", "### What this scan means", interpretation])[m
+[31m-    elif skipped:[m
+[31m-        lines.extend([[m
+[31m-            "",[m
+[31m-            "### What this scan means",[m
+[31m-            "No exact package versions were available to query. "[m
+[31m-            f"The parser skipped {len(skipped)} dependency {'entry' if len(skipped) == 1 else 'entries'}, so "[m
+[31m-            "those dependencies were not checked against OSV.",[m
+[31m-        ])[m
+[31m-    else:[m
+[31m-        lines.extend([[m
+[31m-            "",[m
+[31m-            "### What this scan means",[m
+[31m-            "The scan completed without submitting any exact package versions "[m
+[31m-            "to OSV. No dependency-level security conclusion can be drawn.",[m
+[31m-        ])[m
+[31m-[m
+[31m-    lines.extend(["", "### Dependency manifests"])[m
+[31m-    if manifests:[m
+[31m-        lines.extend(f"- `{path}`" for path in manifests)[m
+[31m-    else:[m
+[31m-        lines.append("- No supported dependency manifests were retrieved.")[m
+[32m+[m[32m    lines.extend([m
+[32m+[m[32m        f"- `{path}`"[m
+[32m+[m[32m        for path in manifests[m
+[32m+[m[32m    )[m
+ [m
+[31m-    if findings:[m
+[32m+[m[32m    # Display vulnerability findings without duplicate advisory records.[m
+[32m+[m[32m    if valid_findings:[m
+         lines.extend(["", "### Vulnerabilities"])[m
+[31m-        for item in findings:[m
+[31m-            advisory = item.get("advisory") or {}[m
+[32m+[m[32m        seen = set()[m
+[32m+[m
+[32m+[m[32m        for item in valid_findings:[m
+[32m+[m[32m            ecosystem = item.get("ecosystem")[m
+[32m+[m[32m            package = item.get("package")[m
+[32m+[m[32m            version = item.get("version")[m
+[32m+[m
+[32m+[m[32m            if not all((ecosystem, package, version)):[m
+[32m+[m[32m                continue[m
+[32m+[m
+[32m+[m[32m            advisory = item.get("advisory", {})[m
+[32m+[m[32m            if not isinstance(advisory, dict):[m
+[32m+[m[32m                advisory = {}[m
+[32m+[m
+             vulnerability_id = advisory.get("id") or "Unknown ID"[m
+[31m-            summary = str(advisory.get("summary") or "No summary supplied by OSV.").replace("\n", " ")[m
+[32m+[m
+[32m+[m[32m            key = ([m
+[32m+[m[32m                ecosystem,[m
+[32m+[m[32m                package,[m
+[32m+[m[32m                version,[m
+[32m+[m[32m                vulnerability_id,[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m            if key in seen:[m
+[32m+[m[32m                continue[m
+[32m+[m
+[32m+[m[32m            seen.add(key)[m
+[32m+[m
+[32m+[m[32m            summary = ([m
+[32m+[m[32m                advisory.get("summary")[m
+[32m+[m[32m                or "No summary supplied by OSV."[m
+[32m+[m[32m            )[m
+[32m+[m[32m            summary = str(summary).replace("\n", " ")[m
+[32m+[m
+             lines.extend([[m
+[31m-                f"#### {vulnerability_id} — `{item.get('package', 'unknown')}=={item.get('version', 'unknown')}`",[m
+[31m-                f"- **Ecosystem:** {item.get('ecosystem', 'Unknown')}",[m
+[32m+[m[32m                f"#### {vulnerability_id} — `{package}=={version}`",[m
+[32m+[m[32m                f"- **Ecosystem:** {ecosystem}",[m
+                 f"- **Summary:** {summary[:500]}",[m
+             ])[m
+[32m+[m
+             fixed = _osv_fixed_versions(advisory)[m
+[32m+[m
+             if fixed:[m
+[32m+[m[32m                fixed_text = ", ".join([m
+[32m+[m[32m                    f"`{version}`" for version in fixed[m
+[32m+[m[32m                )[m
+                 lines.append([m
+[31m-                    f"- **Fixed version(s) reported:** {', '.join(f'`{version}`' for version in fixed)}"[m
+[32m+[m[32m                    f"- **Fixed version(s) reported:** {fixed_text}"[m
+                 )[m
+[31m-            references = [[m
+[31m-                reference.get("url")[m
+[31m-                for reference in advisory.get("references", []) or [][m
+[31m-                if isinstance(reference, dict) and reference.get("url")[m
+[32m+[m
+[32m+[m[32m            references = advisory.get("references", [])[m
+[32m+[m
+[32m+[m[32m            if not isinstance(references, list):[m
+[32m+[m[32m                references = [][m
+[32m+[m
+[32m+[m[32m            reference_urls = [[m
+[32m+[m[32m                ref.get("url")[m
+[32m+[m[32m                for ref in references[m
+[32m+[m[32m                if isinstance(ref, dict) and ref.get("url")[m
+             ][m
+[31m-            if references:[m
+[31m-                lines.append(f"- **References:** [OSV advisory]({references[0]})")[m
+[32m+[m
+[32m+[m[32m            if reference_urls:[m
+[32m+[m[32m                lines.append([m
+[32m+[m[32m                    f"- **References:** [OSV advisory]({reference_urls[0]})"[m
+[32m+[m[32m                )[m
+             elif advisory.get("details_unavailable"):[m
+                 lines.append([m
+[31m-                    "- **Advisory details:** OSV returned the ID, but full details could not be retrieved."[m
+[32m+[m[32m                    "- **Advisory details:** OSV returned the ID, "[m
+[32m+[m[32m                    "but full details could not be retrieved."[m
+                 )[m
+ [m
+[31m-    if skipped:[m
+[31m-        lines.extend(_skipped_summary(skipped))[m
+[32m+[m[32m    # Group skipped dependencies by reason.[m
+[32m+[m[32m    if valid_skipped:[m
+[32m+[m[32m        lines.extend(["", "### Dependencies not checked"])[m
+[32m+[m
+[32m+[m[32m        grouped = {}[m
+[32m+[m
+[32m+[m[32m        for item in valid_skipped:[m
+[32m+[m[32m            reason = item.get([m
+[32m+[m[32m                "reason",[m
+[32m+[m[32m                "No skip reason supplied.",[m
+[32m+[m[32m            )[m
+[32m+[m[32m            grouped.setdefault(str(reason), []).append(item)[m
+[32m+[m
+[32m+[m[32m        for reason, entries in sorted([m
+[32m+[m[32m            grouped.items(),[m
+[32m+[m[32m            key=lambda pair: (-len(pair[1]), pair[0]),[m
+[32m+[m[32m        ):[m
+[32m+[m[32m            lines.append([m
+[32m+[m[32m                f"- **{len(entries)} entr(y/ies):** {reason}"[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m            by_manifest = {}[m
+[32m+[m
+[32m+[m[32m            for item in entries:[m
+[32m+[m[32m                manifest = item.get([m
+[32m+[m[32m                    "manifest",[m
+[32m+[m[32m                    "unknown manifest",[m
+[32m+[m[32m                )[m
+[32m+[m[32m                by_manifest[manifest] = ([m
+[32m+[m[32m                    by_manifest.get(manifest, 0) + 1[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m            if by_manifest:[m
+[32m+[m[32m                manifest_text = ", ".join([m
+[32m+[m[32m                    f"`{name}` ({count})"[m
+[32m+[m[32m                    for name, count in sorted(by_manifest.items())[m
+[32m+[m[32m                )[m
+[32m+[m[32m                lines.append([m
+[32m+[m[32m                    f"  - Manifest(s): {manifest_text}"[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m            examples = list(dict.fromkeys([m
+[32m+[m[32m                item.get("dependency", "unknown")[m
+[32m+[m[32m                for item in entries[m
+[32m+[m[32m            ))[:5][m
+[32m+[m
+[32m+[m[32m            if examples:[m
+[32m+[m[32m                example_text = ", ".join([m
+[32m+[m[32m                    f"`{name}`" for name in examples[m
+[32m+[m[32m                )[m
+[32m+[m[32m                lines.append([m
+[32m+[m[32m                    f"  - Examples: {example_text}"[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m    # Explain the assessment status.[m
+[32m+[m[32m    if assessment == "Complete":[m
+[32m+[m[32m        interpretation = ([m
+[32m+[m[32m            f"OSV checked all {checked} unique package versions "[m
+[32m+[m[32m            "identified by the retrieved supported manifests. "[m
+[32m+[m[32m            "No dependency entries were skipped."[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m    elif assessment == "No dependencies identified":[m
+[32m+[m[32m        interpretation = ([m
+[32m+[m[32m            "No dependency entries were identified in the retrieved "[m
+[32m+[m[32m            "manifests, so no OSV package queries were made."[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m    else:[m
+[32m+[m[32m        interpretation = ([m
+[32m+[m[32m            f"OSV checked {checked_for_coverage} of {total_entries} "[m
+[32m+[m[32m            f"identified dependency entries ({coverage:.1f}% coverage). "[m
+[32m+[m[32m            f"{skipped_count} entries were skipped or unresolved and "[m
+[32m+[m[32m            "are not included in the vulnerability result."[m
+[32m+[m[32m        )[m
+ [m
+     lines.extend([[m
+         "",[m
+[31m-        "> **Important:** A package with no matching OSV record is not guaranteed "[m
+[31m-        "to be secure. This report reflects the OSV data returned at scan time. "[m
+[31m-        "Only exact dependency versions parsed from the supported manifests are "[m
+[31m-        "queried; skipped or unresolved dependencies are not assessed.",[m
+[32m+[m[32m        "### What this scan means",[m
+[32m+[m[32m        interpretation,[m
+[32m+[m[32m        "This assessment covers the supported manifests retrieved by "[m
+[32m+[m[32m        "the repository scan; it does not guarantee that every "[m
+[32m+[m[32m        "dependency in the repository was discovered. A package with "[m
+[32m+[m[32m        "no matching OSV record is not guaranteed to be secure. "[m
+[32m+[m[32m        "This report reflects the OSV data returned at scan time and "[m
+[32m+[m[32m        "covers only the exact versions successfully submitted to OSV.",[m
+     ])[m
+[32m+[m
+     return "\n".join(lines)[m
+[1mdiff --git a/mcp_layer/knowledge_sources/dependency_parser.py b/mcp_layer/knowledge_sources/dependency_parser.py[m
+[1mindex 6667bd7..81af874 100644[m
+[1m--- a/mcp_layer/knowledge_sources/dependency_parser.py[m
+[1m+++ b/mcp_layer/knowledge_sources/dependency_parser.py[m
+[36m@@ -1,7 +1,8 @@[m
+[32m+[m
+ """Parse supported dependency manifests into exact package/version pairs.[m
+ [m
+[31m-Only exact, pinned versions are sent to OSV. Ranges and unpinned entries are[m
+[31m-reported as skipped rather than guessed.[m
+[32m+[m[32mOnly exact, pinned versions are sent to OSV. Ranges, unpinned entries,[m
+[32m+[m[32mand non-registry sources are reported as skipped rather than guessed.[m
+ """[m
+ from __future__ import annotations[m
+ [m
+[36m@@ -12,16 +13,25 @@[m [mfrom typing import Any[m
+ [m
+ [m
+ _PINNED_REQUIREMENT = re.compile([m
+[31m-    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*(?:\[[^\]]+\])?\s*==\s*([A-Za-z0-9][A-Za-z0-9.+!_-]*)\s*(?:;.*)?$"[m
+[32m+[m[32m    r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)\s*"[m
+[32m+[m[32m    r"(?:\[[^\]]+\])?\s*==\s*"[m
+[32m+[m[32m    r"([A-Za-z0-9][A-Za-z0-9.+!_-]*)\s*(?:;.*)?$"[m
+[32m+[m[32m)[m
+[32m+[m
+[32m+[m[32m_EXACT_VERSION = re.compile([m
+[32m+[m[32m    r"^(?:==)?\s*([0-9][A-Za-z0-9.+!_-]*)\s*$"[m
+ )[m
+[31m-_EXACT_VERSION = re.compile(r"^(?:==)?\s*([0-9][A-Za-z0-9.+!_-]*)\s*$")[m
+ [m
+ [m
+ def _normalise_name(name: str) -> str:[m
+     return re.sub(r"[-_.]+", "-", name).lower()[m
+ [m
+ [m
+[31m-def _record(name: str, version: str, ecosystem: str) -> dict[str, str]:[m
+[32m+[m[32mdef _record([m
+[32m+[m[32m    name: str,[m
+[32m+[m[32m    version: str,[m
+[32m+[m[32m    ecosystem: str = "PyPI",[m
+[32m+[m[32m) -> dict[str, str]:[m
+     return {[m
+         "name": name.strip(),[m
+         "normalized_name": _normalise_name(name),[m
+[36m@@ -30,132 +40,525 @@[m [mdef _record(name: str, version: str, ecosystem: str) -> dict[str, str]:[m
+     }[m
+ [m
+ [m
+[31m-def _parse_requirements(content: str, path: str, packages: list, skipped: list) -> None:[m
+[32m+[m[32mdef _skip([m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    dependency: str,[m
+[32m+[m[32m    reason: str,[m
+[32m+[m[32m    line: int | None = None,[m
+[32m+[m[32m) -> None:[m
+[32m+[m[32m    entry = {[m
+[32m+[m[32m        "manifest": path,[m
+[32m+[m[32m        "dependency": str(dependency)[:120],[m
+[32m+[m[32m        "reason": reason,[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m[32m    if line is not None:[m
+[32m+[m[32m        entry["line"] = line[m
+[32m+[m
+[32m+[m[32m    skipped.append(entry)[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _parse_requirements([m
+[32m+[m[32m    content: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+     for line_number, raw_line in enumerate(content.splitlines(), start=1):[m
+         line = raw_line.strip()[m
+[32m+[m
+         if not line or line.startswith("#"):[m
+             continue[m
+[32m+[m
+         if line.startswith(("-", "git+", "http:", "https:", "file:")):[m
+[31m-            skipped.append({"manifest": path, "line": line_number, "dependency": line, "reason": "Editable, included, URL, VCS, or pip option is not resolved by this parser."})[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                line,[m
+[32m+[m[32m                "Editable, included, URL, VCS, or pip option is not resolved by this parser.",[m
+[32m+[m[32m                line_number,[m
+[32m+[m[32m            )[m
+             continue[m
+[32m+[m
+         line = line.split(" #", 1)[0].strip()[m
+         match = _PINNED_REQUIREMENT.match(line)[m
+[32m+[m
+         if match:[m
+[31m-            packages.append(_record(match.group(1), match.group(2), "PyPI"))[m
+[32m+[m[32m            packages.append(_record(match.group(1), match.group(2)))[m
+         else:[m
+[31m-            name_match = re.match(r"^([A-Za-z0-9][A-Za-z0-9._-]*)", line)[m
+[31m-            skipped.append({[m
+[31m-                "manifest": path,[m
+[31m-                "line": line_number,[m
+[31m-                "dependency": name_match.group(1) if name_match else line[:120],[m
+[31m-                "reason": "No exact == version pin was found; dependency was not queried.",[m
+[31m-            })[m
+[32m+[m[32m            name_match = re.match([m
+[32m+[m[32m                r"^([A-Za-z0-9][A-Za-z0-9._-]*)",[m
+[32m+[m[32m                line,[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                name_match.group(1) if name_match else line,[m
+[32m+[m[32m                "No exact == version pin was found; dependency was not queried.",[m
+[32m+[m[32m                line_number,[m
+[32m+[m[32m            )[m
+ [m
+ [m
+[31m-def _parse_pep508(value: str, path: str, skipped: list) -> dict | None:[m
+[32m+[m[32mdef _parse_pep508([m
+[32m+[m[32m    value: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> dict | None:[m
+     match = _PINNED_REQUIREMENT.match(value)[m
+[32m+[m
+     if match:[m
+[31m-        return _record(match.group(1), match.group(2), "PyPI")[m
+[31m-    name_match = re.match(r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)", value)[m
+[31m-    skipped.append({[m
+[31m-        "manifest": path,[m
+[31m-        "dependency": name_match.group(1) if name_match else value[:120],[m
+[31m-        "reason": "Dependency is not pinned to one exact == version.",[m
+[31m-    })[m
+[32m+[m[32m        return _record(match.group(1), match.group(2))[m
+[32m+[m
+[32m+[m[32m    name_match = re.match([m
+[32m+[m[32m        r"^\s*([A-Za-z0-9][A-Za-z0-9._-]*)",[m
+[32m+[m[32m        value,[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m[32m    _skip([m
+[32m+[m[32m        skipped,[m
+[32m+[m[32m        path,[m
+[32m+[m[32m        name_match.group(1) if name_match else value,[m
+[32m+[m[32m        "Dependency is not pinned to one exact == version.",[m
+[32m+[m[32m    )[m
+[32m+[m
+     return None[m
+ [m
+ [m
+[31m-def _parse_pyproject(content: str, path: str, packages: list, skipped: list) -> None:[m
+[32m+[m[32mdef _parse_pyproject([m
+[32m+[m[32m    content: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+     data = tomllib.loads(content)[m
+[32m+[m
+[32m+[m[32m    if not isinstance(data, dict):[m
+[32m+[m[32m        raise ValueError("pyproject root must be a TOML table")[m
+[32m+[m
+     project = data.get("project", {})[m
+[31m-    for dependency in project.get("dependencies", []) or []:[m
+[32m+[m
+[32m+[m[32m    if not isinstance(project, dict):[m
+[32m+[m[32m        raise ValueError("[project] must be a TOML table")[m
+[32m+[m
+[32m+[m[32m    dependencies = project.get("dependencies", []) or [][m
+[32m+[m
+[32m+[m[32m    if not isinstance(dependencies, list):[m
+[32m+[m[32m        raise ValueError("[project].dependencies must be a list")[m
+[32m+[m
+[32m+[m[32m    for dependency in dependencies:[m
+         parsed = _parse_pep508(str(dependency), path, skipped)[m
+[32m+[m
+         if parsed:[m
+             packages.append(parsed)[m
+[31m-    for group in (project.get("optional-dependencies", {}) or {}).values():[m
+[31m-        for dependency in group or []:[m
+[32m+[m
+[32m+[m[32m    optional = project.get("optional-dependencies", {}) or {}[m
+[32m+[m
+[32m+[m[32m    if not isinstance(optional, dict):[m
+[32m+[m[32m        raise ValueError([m
+[32m+[m[32m            "[project.optional-dependencies] must be a TOML table"[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m    for group in optional.values():[m
+[32m+[m[32m        if not isinstance(group, list):[m
+[32m+[m[32m            raise ValueError("Optional dependency groups must be lists")[m
+[32m+[m
+[32m+[m[32m        for dependency in group:[m
+             parsed = _parse_pep508(str(dependency), path, skipped)[m
+[32m+[m
+             if parsed:[m
+                 packages.append(parsed)[m
+ [m
+[31m-    poetry = data.get("tool", {}).get("poetry", {})[m
+[32m+[m[32m    tool = data.get("tool", {}) or {}[m
+[32m+[m
+[32m+[m[32m    if not isinstance(tool, dict):[m
+[32m+[m[32m        raise ValueError("[tool] must be a TOML table")[m
+[32m+[m
+[32m+[m[32m    poetry = tool.get("poetry", {}) or {}[m
+[32m+[m
+[32m+[m[32m    if not isinstance(poetry, dict):[m
+[32m+[m[32m        raise ValueError("[tool.poetry] must be a TOML table")[m
+[32m+[m
+     poetry_sections = [[m
+         poetry.get("dependencies", {}) or {},[m
+         poetry.get("dev-dependencies", {}) or {},[m
+     ][m
+[31m-    for group in (poetry.get("group", {}) or {}).values():[m
+[31m-        if isinstance(group, dict):[m
+[31m-            poetry_sections.append(group.get("dependencies", {}) or {})[m
+[32m+[m
+[32m+[m[32m    groups = poetry.get("group", {}) or {}[m
+[32m+[m
+[32m+[m[32m    if not isinstance(groups, dict):[m
+[32m+[m[32m        raise ValueError("[tool.poetry.group] must be a TOML table")[m
+[32m+[m
+[32m+[m[32m    for group in groups.values():[m
+[32m+[m[32m        if not isinstance(group, dict):[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        poetry_sections.append([m
+[32m+[m[32m            group.get("dependencies", {}) or {}[m
+[32m+[m[32m        )[m
+ [m
+     for section in poetry_sections:[m
+[32m+[m[32m        if not isinstance(section, dict):[m
+[32m+[m[32m            raise ValueError([m
+[32m+[m[32m                "Poetry dependency sections must be TOML tables"[m
+[32m+[m[32m            )[m
+[32m+[m
+         for name, specification in section.items():[m
+[31m-            if name.lower() == "python":[m
+[32m+[m[32m            if str(name).lower() == "python":[m
+                 continue[m
+[31m-            version = specification.get("version") if isinstance(specification, dict) else specification[m
+[32m+[m
+[32m+[m[32m            if isinstance(specification, dict):[m
+[32m+[m[32m                if any([m
+[32m+[m[32m                    key in specification[m
+[32m+[m[32m                    for key in ("git", "url", "path")[m
+[32m+[m[32m                ):[m
+[32m+[m[32m                    _skip([m
+[32m+[m[32m                        skipped,[m
+[32m+[m[32m                        path,[m
+[32m+[m[32m                        str(name),[m
+[32m+[m[32m                        "Poetry dependency uses a Git, URL, or local path source.",[m
+[32m+[m[32m                    )[m
+[32m+[m[32m                    continue[m
+[32m+[m
+[32m+[m[32m                version = specification.get("version")[m
+[32m+[m[32m            else:[m
+[32m+[m[32m                version = specification[m
+[32m+[m
+             match = _EXACT_VERSION.match(str(version or ""))[m
+[32m+[m
+             if match:[m
+[31m-                packages.append(_record(name, match.group(1), "PyPI"))[m
+[32m+[m[32m                packages.append([m
+[32m+[m[32m                    _record(str(name), match.group(1))[m
+[32m+[m[32m                )[m
+             else:[m
+[31m-                skipped.append({"manifest": path, "dependency": name, "reason": "Poetry constraint is not one exact version."})[m
+[32m+[m[32m                _skip([m
+[32m+[m[32m                    skipped,[m
+[32m+[m[32m                    path,[m
+[32m+[m[32m                    str(name),[m
+[32m+[m[32m                    "Poetry constraint is not one exact version.",[m
+[32m+[m[32m                )[m
+ [m
+ [m
+[31m-def _parse_pipfile_lock(content: str, path: str, packages: list, skipped: list) -> None:[m
+[32m+[m[32mdef _parse_pipfile_lock([m
+[32m+[m[32m    content: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+     data = json.loads(content)[m
+[32m+[m
+[32m+[m[32m    if not isinstance(data, dict):[m
+[32m+[m[32m        raise ValueError("Pipfile.lock root must be a JSON object")[m
+[32m+[m
+     for section_name in ("default", "develop"):[m
+[31m-        for name, specification in (data.get(section_name, {}) or {}).items():[m
+[31m-            version = specification.get("version") if isinstance(specification, dict) else None[m
+[32m+[m[32m        section = data.get(section_name, {}) or {}[m
+[32m+[m
+[32m+[m[32m        if not isinstance(section, dict):[m
+[32m+[m[32m            raise ValueError([m
+[32m+[m[32m                f"Pipfile.lock [{section_name}] must be an object"[m
+[32m+[m[32m            )[m
+[32m+[m
+[32m+[m[32m        for name, specification in section.items():[m
+[32m+[m[32m            if not isinstance(specification, dict):[m
+[32m+[m[32m                _skip([m
+[32m+[m[32m                    skipped,[m
+[32m+[m[32m                    path,[m
+[32m+[m[32m                    str(name),[m
+[32m+[m[32m                    "Lockfile entry is malformed.",[m
+[32m+[m[32m                )[m
+[32m+[m[32m                continue[m
+[32m+[m
+[32m+[m[32m            version = specification.get("version")[m
+             match = _EXACT_VERSION.match(str(version or ""))[m
+[32m+[m
+             if match:[m
+[31m-                packages.append(_record(name, match.group(1), "PyPI"))[m
+[32m+[m[32m                packages.append([m
+[32m+[m[32m                    _record(str(name), match.group(1))[m
+[32m+[m[32m                )[m
+             else:[m
+[31m-                skipped.append({"manifest": path, "dependency": name, "reason": "Lockfile entry has no exact version."})[m
+[32m+[m[32m                _skip([m
+[32m+[m[32m                    skipped,[m
+[32m+[m[32m                    path,[m
+[32m+[m[32m                    str(name),[m
+[32m+[m[32m                    "Lockfile entry has no exact version.",[m
+[32m+[m[32m                )[m
+ [m
+ [m
+[31m-def _parse_poetry_lock(content: str, path: str, packages: list, skipped: list) -> None:[m
+[31m-    data = tomllib.loads(content)[m
+[31m-    for item in data.get("package", []) or []:[m
+[32m+[m[32mdef _is_non_registry_source(item: dict) -> bool:[m
+[32m+[m[32m    """Identify direct URL, VCS, local, and other non-registry sources."""[m
+[32m+[m[32m    source = item.get("source")[m
+[32m+[m
+[32m+[m[32m    if isinstance(source, dict):[m
+[32m+[m[32m        source_type = str(source.get("type", "")).lower()[m
+[32m+[m
+[32m+[m[32m        if source_type in {[m
+[32m+[m[32m            "git",[m
+[32m+[m[32m            "directory",[m
+[32m+[m[32m            "file",[m
+[32m+[m[32m            "url",[m
+[32m+[m[32m            "editable",[m
+[32m+[m[32m            "vcs",[m
+[32m+[m[32m            "path",[m
+[32m+[m[32m        }:[m
+[32m+[m[32m            return True[m
+[32m+[m
+[32m+[m[32m        if any([m
+[32m+[m[32m            source.get(key)[m
+[32m+[m[32m            for key in ([m
+[32m+[m[32m                "git",[m
+[32m+[m[32m                "directory",[m
+[32m+[m[32m                "url",[m
+[32m+[m[32m                "path",[m
+[32m+[m[32m                "editable",[m
+[32m+[m[32m                "vcs",[m
+[32m+[m[32m            )[m
+[32m+[m[32m        ):[m
+[32m+[m[32m            return True[m
+[32m+[m
+[32m+[m[32m    return any([m
+[32m+[m[32m        item.get(key)[m
+[32m+[m[32m        for key in ([m
+[32m+[m[32m            "url",[m
+[32m+[m[32m            "vcs",[m
+[32m+[m[32m            "git",[m
+[32m+[m[32m            "directory",[m
+[32m+[m[32m            "path",[m
+[32m+[m[32m            "editable",[m
+[32m+[m[32m            "direct_url",[m
+[32m+[m[32m        )[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _parse_lock_entries([m
+[32m+[m[32m    entries: Any,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+[32m+[m[32m    if isinstance(entries, dict):[m
+[32m+[m[32m        entries = list(entries.values())[m
+[32m+[m
+[32m+[m[32m    if not isinstance(entries, list):[m
+[32m+[m[32m        raise ValueError([m
+[32m+[m[32m            "Lockfile package entries must be an array or object"[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m    for item in entries:[m
+[32m+[m[32m        if not isinstance(item, dict):[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                "unknown",[m
+[32m+[m[32m                "Lockfile package entry is malformed.",[m
+[32m+[m[32m            )[m
+[32m+[m[32m            continue[m
+[32m+[m
+         name = item.get("name")[m
+         version = item.get("version")[m
+[31m-        if name and version:[m
+[31m-            packages.append(_record(str(name), str(version), "PyPI"))[m
+[31m-        else:[m
+[31m-            skipped.append({"manifest": path, "dependency": str(name or "unknown"), "reason": "Lockfile entry is missing name or version."})[m
+[32m+[m
+[32m+[m[32m        if not name:[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                "unknown",[m
+[32m+[m[32m                "Lockfile entry is missing its package name.",[m
+[32m+[m[32m            )[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        if _is_non_registry_source(item):[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                str(name),[m
+[32m+[m[32m                "Non-registry dependency source is not queried as a PyPI package.",[m
+[32m+[m[32m            )[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        match = _EXACT_VERSION.match(str(version or ""))[m
+[32m+[m
+[32m+[m[32m        if not match:[m
+[32m+[m[32m            _skip([m
+[32m+[m[32m                skipped,[m
+[32m+[m[32m                path,[m
+[32m+[m[32m                str(name),[m
+[32m+[m[32m                "Lockfile entry has no valid exact version.",[m
+[32m+[m[32m            )[m
+[32m+[m[32m            continue[m
+[32m+[m
+[32m+[m[32m        packages.append([m
+[32m+[m[32m            _record(str(name), match.group(1))[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef _parse_toml_lock_packages([m
+[32m+[m[32m    content: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+[32m+[m[32m    data = tomllib.loads(content)[m
+[32m+[m
+[32m+[m[32m    if not isinstance(data, dict):[m
+[32m+[m[32m        raise ValueError("Lockfile root must be a TOML table")[m
+[32m+[m
+[32m+[m[32m    basename = ([m
+[32m+[m[32m        path.replace("\\", "/")[m
+[32m+[m[32m        .rsplit("/", 1)[-1][m
+[32m+[m[32m        .lower()[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m[32m    if basename.startswith("pylock.") or basename == "pylock.toml":[m
+[32m+[m[32m        entries = data.get("packages", [])[m
+[32m+[m[32m    else:[m
+[32m+[m[32m        # Poetry and uv lockfiles use [[package]].[m
+[32m+[m[32m        entries = data.get("package", [])[m
+[32m+[m
+[32m+[m[32m    _parse_lock_entries([m
+[32m+[m[32m        entries,[m
+[32m+[m[32m        path,[m
+[32m+[m[32m        packages,[m
+[32m+[m[32m        skipped,[m
+[32m+[m[32m    )[m
+ [m
+ [m
+[31m-def parse_dependency_manifests(files: list[dict[str, Any]]) -> dict[str, list]:[m
+[31m-    """Parse files returned by GitHub retrieval.[m
+[32m+[m[32mdef _parse_pdm_lock([m
+[32m+[m[32m    content: str,[m
+[32m+[m[32m    path: str,[m
+[32m+[m[32m    packages: list,[m
+[32m+[m[32m    skipped: list,[m
+[32m+[m[32m) -> None:[m
+[32m+[m[32m    """Parse JSON- or TOML-formatted PDM lockfiles."""[m
+ [m
+[31m-    Supported: requirements.txt, pyproject.toml, Pipfile.lock, poetry.lock.[m
+[31m-    Unknown manifests are ignored. Malformed supported manifests raise a[m
+[31m-    ValueError naming the file so the caller does not silently claim a scan.[m
+[32m+[m[32m    try:[m
+[32m+[m[32m        data = json.loads(content)[m
+[32m+[m[32m    except json.JSONDecodeError:[m
+[32m+[m[32m        data = tomllib.loads(content)[m
+[32m+[m
+[32m+[m[32m    if not isinstance(data, dict):[m
+[32m+[m[32m        raise ValueError([m
+[32m+[m[32m            "PDM lockfile root must be a JSON object or TOML table"[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m    entries = data.get("packages")[m
+[32m+[m
+[32m+[m[32m    if entries is None:[m
+[32m+[m[32m        entries = data.get("package", [])[m
+[32m+[m
+[32m+[m[32m    _parse_lock_entries([m
+[32m+[m[32m        entries,[m
+[32m+[m[32m        path,[m
+[32m+[m[32m        packages,[m
+[32m+[m[32m        skipped,[m
+[32m+[m[32m    )[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef parse_dependency_manifests([m
+[32m+[m[32m    files: list[dict[str, Any]],[m
+[32m+[m[32m) -> dict[str, list]:[m
+[32m+[m[32m    """Parse supported dependency manifests retrieved from GitHub.[m
+[32m+[m
+[32m+[m[32m    Supported:[m
+[32m+[m[32m      - requirements.txt[m
+[32m+[m[32m      - pyproject.toml[m
+[32m+[m[32m      - Pipfile.lock[m
+[32m+[m[32m      - poetry.lock[m
+[32m+[m[32m      - uv.lock[m
+[32m+[m[32m      - pdm.lock[m
+[32m+[m[32m      - pylock.toml and named pylock.*.toml files[m
+[32m+[m
+[32m+[m[32m    Lockfiles contribute resolved versions. Only exact versions from[m
+[32m+[m[32m    registry-resolved dependencies are sent to OSV. Unsupported, unpinned,[m
+[32m+[m[32m    and non-registry entries are reported as skipped.[m
+     """[m
+[32m+[m
+[32m+[m[32m    if not isinstance(files, list):[m
+[32m+[m[32m        raise ValueError([m
+[32m+[m[32m            "Retrieved manifest files must be provided as a list"[m
+[32m+[m[32m        )[m
+[32m+[m
+     packages: list[dict] = [][m
+     skipped: list[dict] = [][m
+     manifests: list[str] = [][m
+ [m
+[32m+[m[32m    supported = {[m
+[32m+[m[32m        "requirements.txt",[m
+[32m+[m[32m        "pyproject.toml",[m
+[32m+[m[32m        "pipfile.lock",[m
+[32m+[m[32m        "poetry.lock",[m
+[32m+[m[32m        "uv.lock",[m
+[32m+[m[32m        "pdm.lock",[m
+[32m+[m[32m    }[m
+[32m+[m
+     for item in files:[m
+[32m+[m[32m        if not isinstance(item, dict):[m
+[32m+[m[32m            continue[m
+[32m+[m
+         path = str(item.get("path", ""))[m
+[31m-        basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()[m
+[32m+[m
+[32m+[m[32m        basename = ([m
+[32m+[m[32m            path.replace("\\", "/")[m
+[32m+[m[32m            .rsplit("/", 1)[-1][m
+[32m+[m[32m            .lower()[m
+[32m+[m[32m        )[m
+[32m+[m
+         content = str(item.get("content", ""))[m
+[31m-        if basename not in {"requirements.txt", "pyproject.toml", "pipfile.lock", "poetry.lock"}:[m
+[32m+[m
+[32m+[m[32m        is_pylock = ([m
+[32m+[m[32m            basename == "pylock.toml"[m
+[32m+[m[32m            or ([m
+[32m+[m[32m                basename.startswith("pylock.")[m
+[32m+[m[32m                and basename.endswith(".toml")[m
+[32m+[m[32m            )[m
+[32m+[m[32m        )[m
+[32m+[m
+[32m+[m[32m        if basename not in supported and not is_pylock:[m
+             continue[m
+[32m+[m
+         manifests.append(path)[m
+[32m+[m
+         try:[m
+             if basename == "requirements.txt":[m
+[31m-                _parse_requirements(content, path, packages, skipped)[m
+[32m+[m[32m                _parse_requirements([m
+[32m+[m[32m                    content, path, packages, skipped[m
+[32m+[m[32m                )[m
+[32m+[m
+             elif basename == "pyproject.toml":[m
+[31m-                _parse_pyproject(content, path, packages, skipped)[m
+[32m+[m[32m                _parse_pyproject([m
+[32m+[m[32m                    content, path, packages, skipped[m
+[32m+[m[32m                )[m
+[32m+[m
+             elif basename == "pipfile.lock":[m
+[31m-                _parse_pipfile_lock(content, path, packages, skipped)[m
+[31m-            elif basename == "poetry.lock":[m
+[31m-                _parse_poetry_lock(content, path, packages, skipped)[m
+[32m+[m[32m                _parse_pipfile_lock([m
+[32m+[m[32m                    content, path, packages, skipped[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m            elif basename == "pdm.lock":[m
+[32m+[m[32m                _parse_pdm_lock([m
+[32m+[m[32m                    content, path, packages, skipped[m
+[32m+[m[32m                )[m
+[32m+[m
+[32m+[m[32m            elif basename in {"poetry.lock", "uv.lock"} or is_pylock:[m
+[32m+[m[32m                _parse_toml_lock_packages([m
+[32m+[m[32m                    content, path, packages, skipped[m
+[32m+[m[32m                )[m
+[32m+[m
+         except (ValueError, TypeError, json.JSONDecodeError) as exc:[m
+[31m-            raise ValueError(f"Could not parse dependency manifest '{path}': {type(exc).__name__}.") from None[m
+[32m+[m[32m            raise ValueError([m
+[32m+[m[32m                f"Could not parse dependency manifest '{path}': "[m
+[32m+[m[32m                f"{type(exc).__name__}."[m
+[32m+[m[32m            ) from None[m
+ [m
+     # De-duplicate identical ecosystem/name/version tuples across manifests.[m
+     unique: dict[tuple[str, str, str], dict] = {}[m
+[32m+[m
+     for package in packages:[m
+[31m-        key = (package["ecosystem"], package["normalized_name"], package["version"])[m
+[32m+[m[32m        key = ([m
+[32m+[m[32m            package["ecosystem"],[m
+[32m+[m[32m            package["normalized_name"],[m
+[32m+[m[32m            package["version"],[m
+[32m+[m[32m        )[m
+[32m+[m
+         unique.setdefault(key, package)[m
+ [m
+     return {[m
+[1mdiff --git a/tests/test_dependency_parser.py b/tests/test_dependency_parser.py[m
+[1mindex 43ba586..42da966 100644[m
+[1m--- a/tests/test_dependency_parser.py[m
+[1m+++ b/tests/test_dependency_parser.py[m
+[36m@@ -52,3 +52,59 @@[m [mdef test_duplicate_packages_are_deduplicated():[m
+         {"path": "dev/requirements.txt", "content": "requests==2.31.0"},[m
+     ])[m
+     assert len(result["packages"]) == 1[m
+[32m+[m
+[32m+[m[32mdef test_uv_and_pep751_pylock_parse_resolved_registry_versions():[m
+[32m+[m[32m    uv_lock = '''version = 1[m
+[32m+[m[32mrequires-python = ">=3.10"[m
+[32m+[m
+[32m+[m[32m[[package]][m
+[32m+[m[32mname = "requests"[m
+[32m+[m[32mversion = "2.32.3"[m
+[32m+[m[32msource = { registry = "https://pypi.org/simple" }[m
+[32m+[m
+[32m+[m[32m[[package]][m
+[32m+[m[32mname = "local-lib"[m
+[32m+[m[32mversion = "1.0.0"[m
+[32m+[m[32msource = { git = "https://example.com/repo.git" }[m
+[32m+[m[32m'''[m
+[32m+[m[32m    pylock = '''lock-version = "1.0"[m
+[32m+[m[32mcreated-by = "test"[m
+[32m+[m
+[32m+[m[32m[[packages]][m
+[32m+[m[32mname = "urllib3"[m
+[32m+[m[32mversion = "2.2.3"[m
+[32m+[m[32m'''[m
+[32m+[m[32m    result = parse_dependency_manifests([[m
+[32m+[m[32m        {"path": "uv.lock", "content": uv_lock},[m
+[32m+[m[32m        {"path": "pylock.toml", "content": pylock},[m
+[32m+[m[32m    ])[m
+[32m+[m[32m    assert {(p["name"], p["version"]) for p in result["packages"]} == {[m
+[32m+[m[32m        ("requests", "2.32.3"),[m
+[32m+[m[32m        ("urllib3", "2.2.3"),[m
+[32m+[m[32m    }[m
+[32m+[m[32m    assert len(result["skipped"]) == 1[m
+[32m+[m[32m    assert "Non-registry" in result["skipped"][0]["reason"][m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef test_pdm_lock_parses_locked_versions():[m
+[32m+[m[32m    pdm = json.dumps({"metadata": {"lock_version": "4.5"}, "packages": [[m
+[32m+[m[32m        {"name": "flask", "version": "3.0.2"},[m
+[32m+[m[32m        {"name": "requests", "version": "2.31.0"},[m
+[32m+[m[32m    ]})[m
+[32m+[m[32m    result = parse_dependency_manifests([{"path": "pdm.lock", "content": pdm}])[m
+[32m+[m[32m    assert {(p["name"], p["version"]) for p in result["packages"]} == {[m
+[32m+[m[32m        ("flask", "3.0.2"),[m
+[32m+[m[32m        ("requests", "2.31.0"),[m
+[32m+[m[32m    }[m
+[32m+[m
+[32m+[m
+[32m+[m[32mdef test_named_pylock_variant_is_recognized():[m
+[32m+[m[32m    pylock = '''lock-version = "1.0"[m
+[32m+[m[32mcreated-by = "test"[m
+[32m+[m
+[32m+[m[32m[[packages]][m
+[32m+[m[32mname = "idna"[m
+[32m+[m[32mversion = "3.7"[m
+[32m+[m[32m'''[m
+[32m+[m[32m    result = parse_dependency_manifests([{"path": "pylock.production.toml", "content": pylock}])[m
+[32m+[m[32m    assert [(p["name"], p["version"]) for p in result["packages"]] == [("idna", "3.7")][m
+[1mdiff --git a/tests/test_osv_report.py b/tests/test_osv_report.py[m
+[1mindex 4efdb6a..d561c24 100644[m
+[1m--- a/tests/test_osv_report.py[m
+[1m+++ b/tests/test_osv_report.py[m
+[36m@@ -1,78 +1,46 @@[m
+ from agents.osv_report import format_osv_report[m
+ [m
+ [m
+[31m-def test_report_explains_findings_and_no_match_counts():[m
+[31m-    report = format_osv_report({[m
+[31m-        "repository": "owner/repo",[m
+[31m-        "manifests": ["requirements.txt"],[m
+[31m-        "skipped": [],[m
+[31m-        "scan": {[m
+[31m-            "checked": 3,[m
+[31m-            "findings": [[m
+[31m-                {[m
+[31m-                    "ecosystem": "PyPI",[m
+[31m-                    "package": "flask",[m
+[31m-                    "version": "1.0.0",[m
+[31m-                    "advisory": {"id": "GHSA-1234", "summary": "Test issue"},[m
+[31m-                },[m
+[31m-                {[m
+[31m-                    "ecosystem": "PyPI",[m
+[31m-                    "package": "flask",[m
+[31m-                    "version": "1.0.0",[m
+[31m-                    "advisory": {"id": "GHSA-1234", "summary": "Duplicate record"},[m
+[31m-                },[m
+[31m-            ],[m
+[31m-        },[m
+[31m-    })[m
+[31m-[m
+[31m-    assert "Exact package versions checked:** 3" in report[m
+[31m-    assert "Packages with OSV findings:** 1" in report[m
+[31m-    assert "Packages with no matching OSV finding:** 2" in report[m
+[31m-    assert "Distinct package/advisory records:** 1" in report[m
+[31m-    assert "OSV checked 3 exact package version(s)" in report[m
+[31m-    assert "not guaranteed" in report[m
+[31m-[m
+[31m-[m
+[31m-def test_report_groups_skipped_entries_by_reason():[m
+[31m-    reason = "No exact == version pin was found; dependency was not queried."[m
+[31m-    report = format_osv_report({[m
+[31m-        "repository": "owner/repo",[m
+[31m-        "manifests": ["requirements.txt"],[m
+[32m+[m[32mdef test_partial_assessment_reports_coverage_and_skipped_entries():[m
+[32m+[m[32m    result = {[m
+[32m+[m[32m        "repository": "google/GNM",[m
+[32m+[m[32m        "manifests": ["pyproject.toml"],[m
+[32m+[m[32m        "packages": [{"name": "flask", "version": "3.0.0", "ecosystem": "PyPI"}],[m
+         "skipped": [[m
+[31m-            {"manifest": "requirements.txt", "dependency": "requests", "reason": reason},[m
+[31m-            {"manifest": "requirements.txt", "dependency": "numpy", "reason": reason},[m
+[31m-            {"manifest": "pyproject.toml", "dependency": "pandas", "reason": "Dependency is not pinned."},[m
+[32m+[m[32m            {"manifest": "pyproject.toml", "dependency": "numpy", "reason": "Not exact."},[m
+[32m+[m[32m            {"manifest": "pyproject.toml", "dependency": "pandas", "reason": "Not exact."},[m
+         ],[m
+         "scan": {"checked": 1, "findings": []},[m
+[31m-    })[m
+[31m-[m
+[31m-    assert "Dependency entries skipped:** 3" in report[m
+[31m-    assert "2 entries — No exact == version pin" in report[m
+[31m-    assert "`requests`, `numpy`" in report[m
+[31m-    assert "1 entry — Dependency is not pinned." in report[m
+[32m+[m[32m    }[m
+[32m+[m[32m    report = format_osv_report(result)[m
+[32m+[m[32m    assert "**Assessment status:** **Partial**" in report[m
+[32m+[m[32m    assert "**Assessment coverage:** 33.3%" in report[m
+[32m+[m[32m    assert "2 entr(y/ies)" in report[m
+[32m+[m[32m    assert "OSV checked 1 of 3" in report[m
+ [m
+ [m
+[31m-def test_report_explains_when_no_exact_versions_were_checked():[m
+[31m-    report = format_osv_report({[m
+[31m-        "repository": "owner/repo",[m
+[31m-        "manifests": ["pyproject.toml"],[m
+[31m-        "skipped": [[m
+[31m-            {"manifest": "pyproject.toml", "dependency": "requests", "reason": "Range constraint"}[m
+[31m-        ],[m
+[31m-        "scan": {"checked": 0, "findings": []},[m
+[31m-    })[m
+[31m-[m
+[31m-    assert "No exact package versions were available to query." in report[m
+[31m-    assert "those dependencies were not checked against OSV" in report[m
+[32m+[m[32mdef test_complete_assessment_is_explicit():[m
+[32m+[m[32m    result = {[m
+[32m+[m[32m        "repository": "example/project",[m
+[32m+[m[32m        "manifests": ["requirements.txt"],[m
+[32m+[m[32m        "packages": [{"name": "flask", "version": "3.0.0", "ecosystem": "PyPI"}],[m
+[32m+[m[32m        "skipped": [],[m
+[32m+[m[32m        "scan": {"checked": 1, "findings": []},[m
+[32m+[m[32m    }[m
+[32m+[m[32m    report = format_osv_report(result)[m
+[32m+[m[32m    assert "**Assessment status:** **Complete**" in report[m
+[32m+[m[32m    assert "**Assessment coverage:** 100.0%" in report[m
+[32m+[m[32m    assert "No dependency entries were skipped." in report[m
+ [m
+ [m
+[31m-def test_report_handles_empty_scan_without_claiming_security():[m
+[31m-    report = format_osv_report({[m
+[31m-        "repository": "owner/repo",[m
+[31m-        "manifests": ["requirements.txt"],[m
+[32m+[m[32mdef test_zero_packages_is_not_reported_as_clean_scan():[m
+[32m+[m[32m    result = {[m
+[32m+[m[32m        "repository": "example/project",[m
+[32m+[m[32m        "manifests": ["pyproject.toml"],[m
+[32m+[m[32m        "packages": [],[m
+         "skipped": [],[m
+         "scan": {"checked": 0, "findings": []},[m
+[31m-    })[m
+[31m-[m
+[31m-    assert "without submitting any exact package versions" in report[m
+[31m-    assert "No dependency-level security conclusion can be drawn." in report[m
+[32m+[m[32m    }[m
+[32m+[m[32m    report = format_osv_report(result)[m
+[32m+[m[32m    assert "No dependencies identified" in report[m
+[32m+[m[32m    assert "No dependency entries were identified" in report[m
