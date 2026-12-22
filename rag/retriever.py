@@ -161,7 +161,7 @@ def rank_repository(
     ranked = []
     seen_paths = set()
     for item in ranked_chunks:
-        path = str(item.get("path", "")).replace("\\\\", "/").lower()
+        path = str(item.get("path", "")).replace("\\", "/").lower()
         if not path or path in seen_paths:
             continue
         seen_paths.add(path)
