@@ -74,6 +74,35 @@ class GitHubMCPAuthenticationRequired(RuntimeError):
         self.authorization_url = authorization_url
 
 
+class GitHubPATAuthenticationFailed(PermissionError):
+    """Raised when GitHub explicitly rejects a request-scoped private-repo PAT."""
+
+
+def _is_pat_authentication_failure(error: BaseException) -> bool:
+    """Recognize explicit GitHub credential rejection, not generic access errors."""
+    if isinstance(error, BaseExceptionGroup):
+        return any(
+            _is_pat_authentication_failure(child)
+            for child in error.exceptions
+        )
+
+    message = " ".join(str(error).lower().split())
+    explicit_markers = (
+        "bad credentials",
+        "invalid token",
+        "token has expired",
+        "token expired",
+        "expired token",
+        "authentication failed",
+        "requires authentication",
+        "http 401",
+        "status code 401",
+        "status: 401",
+        "unauthorized",
+    )
+    return any(marker in message for marker in explicit_markers)
+
+
 def _normalise_visibility(visibility: Optional[str]) -> str:
     value = (visibility or "").strip().lower()
     if value not in {"public", "private"}:
@@ -835,9 +864,22 @@ class GitHubMCPClient:
                     owner, repo, question or "", max_files, secret,
                     manifests_only, unretrieved,
                 )
-            except GitHubMCPAuthenticationRequired:
+            except (GitHubMCPAuthenticationRequired, GitHubPATAuthenticationFailed):
                 raise
             except Exception as exc:
+                if _is_pat_authentication_failure(exc):
+                    # Keep invalid/expired PATs distinct from genuine retrieval
+                    # failures so reliability metrics do not count auth rejection.
+                    log.info(
+                        "Private GitHub PAT was rejected for %s/%s (%s).",
+                        owner,
+                        repo,
+                        type(exc).__name__,
+                    )
+                    raise GitHubPATAuthenticationFailed(
+                        "GitHub rejected the supplied PAT. Verify that it is "
+                        "valid, unexpired, and has repository read access."
+                    ) from None
 
                 def describe_exception(error):
                     if isinstance(error, BaseExceptionGroup):
