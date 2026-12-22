@@ -7,6 +7,7 @@ from typing import Any
 import requests
 
 OSV_BASE_URL = "https://api.osv.dev/v1"
+MAX_RESULT_PAGES = 20
 
 
 class OSVClientError(RuntimeError):
@@ -63,18 +64,34 @@ class OSVClient:
                 {"package": {"name": item["name"], "ecosystem": item["ecosystem"]}, "version": item["version"]}
                 for item in batch
             ]
-            response = self._post("querybatch", {"queries": queries})
-            results = response.get("results", [])
-            if not isinstance(results, list) or len(results) != len(batch):
-                raise OSVClientError("OSV returned a batch response that did not match the submitted packages.")
+            batch_ids: list[set] = [set() for _ in batch]
+            pending = list(enumerate(queries))
 
-            for package, result in zip(batch, results):
+            # OSV paginates large results; only the queries with a token repeat.
+            for _page in range(MAX_RESULT_PAGES):
+                response = self._post("querybatch", {"queries": [query for _, query in pending]})
+                results = response.get("results", [])
+                if not isinstance(results, list) or len(results) != len(pending):
+                    raise OSVClientError("OSV returned a batch response that did not match the submitted packages.")
+
+                following = []
+                for (index, query), result in zip(pending, results):
+                    batch_ids[index].update(
+                        item.get("id") for item in (result.get("vulns", []) or [])
+                        if isinstance(item, dict) and item.get("id")
+                    )
+                    token = result.get("next_page_token")
+                    if token:
+                        following.append((index, {**query, "page_token": token}))
+                pending = following
+                if not pending:
+                    break
+            else:
+                raise OSVClientError("OSV result pagination did not finish; the scan would be incomplete.")
+
+            for package, ids in zip(batch, batch_ids):
                 checked += 1
-                ids = sorted({
-                    item.get("id") for item in (result.get("vulns", []) or [])
-                    if isinstance(item, dict) and item.get("id")
-                })
-                for vulnerability_id in ids:
+                for vulnerability_id in sorted(ids):
                     advisory = self._get_vulnerability(vulnerability_id)
                     findings.append({
                         "package": package["name"],

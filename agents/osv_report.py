@@ -63,6 +63,11 @@ def format_osv_report(result: dict) -> str:
     if not isinstance(manifests, list):
         manifests = []
 
+    unretrieved = result.get("unretrieved", [])
+    if not isinstance(unretrieved, list):
+        unretrieved = []
+    unretrieved = [item for item in unretrieved if isinstance(item, dict)]
+
     try:
         checked = max(0, int(scan.get("checked", 0) or 0))
     except (TypeError, ValueError):
@@ -128,7 +133,9 @@ def format_osv_report(result: dict) -> str:
 
     # A scan is complete only if every unique package was checked
     # and no dependencies were skipped.
-    if total_entries == 0:
+    if unretrieved:
+        assessment = "Partial"
+    elif total_entries == 0:
         assessment = "No dependencies identified"
     elif skipped_count == 0 and checked == package_count:
         assessment = "Complete"
@@ -158,6 +165,15 @@ def format_osv_report(result: dict) -> str:
         f"- `{path}`"
         for path in manifests
     )
+
+    if unretrieved:
+        lines.extend(["", "### Manifests or directories not retrieved"])
+        lines.extend(
+            f"- `{item.get('path', 'unknown')}`: {item.get('reason', 'No reason supplied.')}"
+            for item in unretrieved[:20]
+        )
+        if len(unretrieved) > 20:
+            lines.append(f"- {len(unretrieved) - 20} more not listed.")
 
     # Display vulnerability findings without duplicate advisory records.
     if valid_findings:
@@ -307,6 +323,12 @@ def format_osv_report(result: dict) -> str:
             f"identified dependency entries ({coverage:.1f}% coverage). "
             f"{skipped_count} entries were skipped or unresolved and "
             "are not included in the vulnerability result."
+        )
+
+    if unretrieved:
+        interpretation += (
+            f" {len(unretrieved)} manifest(s) or location(s) were not retrieved; "
+            "their dependencies are not counted in the coverage figure."
         )
 
     lines.extend([

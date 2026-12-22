@@ -27,6 +27,21 @@ def _normalise_name(name: str) -> str:
     return re.sub(r"[-_.]+", "-", name).lower()
 
 
+def is_supported_manifest(path: str) -> bool:
+    """True when the parser can read a manifest with this file name."""
+    basename = path.replace("\\", "/").rsplit("/", 1)[-1].lower()
+
+    return basename in {
+        "requirements.txt",
+        "pyproject.toml",
+        "pipfile.lock",
+        "poetry.lock",
+        "uv.lock",
+        "pdm.lock",
+        "pylock.toml",
+    } or (basename.startswith("pylock.") and basename.endswith(".toml"))
+
+
 def _record(
     name: str,
     version: str,
@@ -68,8 +83,13 @@ def _parse_requirements(
     for line_number, raw_line in enumerate(content.splitlines(), start=1):
         line = raw_line.strip()
 
-        if not line or line.startswith("#"):
+        # pip-compile writes --hash options on continuation lines. They are
+        # not dependencies, and must not hide the pin on the line above them.
+        if not line or line.startswith(("#", "--hash=")):
             continue
+
+        line = re.sub(r"\s+--hash=\S+", "", line)
+        line = line.removesuffix("\\").rstrip()
 
         if line.startswith(("-", "git+", "http:", "https:", "file:")):
             _skip(
@@ -300,6 +320,7 @@ def _is_non_registry_source(item: dict) -> bool:
             "editable",
             "vcs",
             "path",
+            "virtual",
         }:
             return True
 
@@ -312,6 +333,7 @@ def _is_non_registry_source(item: dict) -> bool:
                 "path",
                 "editable",
                 "vcs",
+                "virtual",
             )
         ):
             return True
@@ -481,15 +503,6 @@ def parse_dependency_manifests(
     skipped: list[dict] = []
     manifests: list[str] = []
 
-    supported = {
-        "requirements.txt",
-        "pyproject.toml",
-        "pipfile.lock",
-        "poetry.lock",
-        "uv.lock",
-        "pdm.lock",
-    }
-
     for item in files:
         if not isinstance(item, dict):
             continue
@@ -512,7 +525,7 @@ def parse_dependency_manifests(
             )
         )
 
-        if basename not in supported and not is_pylock:
+        if not is_supported_manifest(path):
             continue
 
         manifests.append(path)

@@ -90,7 +90,9 @@ def authorize_tool(tool_name, args, owner, repo):
                 "MCP request targets an unauthorized repository."
             )
 
-        validate_repository_path(args.get("path"))
+        # "/" is the server's name for the root directory of this repository.
+        if args.get("path") != "/":
+            validate_repository_path(args.get("path"))
         return True
 
     if tool_name == "search_code":

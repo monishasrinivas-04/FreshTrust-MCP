@@ -9,13 +9,6 @@ from mcp_layer.knowledge_sources.osv_client import OSVClient
 from security.input_validation import parse_github_repo_url
 from security.request_secret import encrypted_request_secret, get_request_secret
 
-MANIFEST_SEARCH = (
-    "filename:requirements.txt OR filename:pyproject.toml OR "
-    "filename:Pipfile.lock OR filename:poetry.lock OR "
-    "filename:uv.lock OR filename:pdm.lock OR filename:pylock.toml OR filename:pylock.*.toml"
-)
-
-
 def run_dependency_scan(repo_url: str, visibility: str = "Public", github_token: str = "") -> dict:
     """Retrieve supported manifests and query OSV for exact dependency versions.
 
@@ -32,11 +25,13 @@ def run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:
     with encrypted_request_secret(github_token if visibility == "Private" else ""):
         token = get_request_secret() if visibility == "Private" else None
         client = GitHubMCPClient()
+        unretrieved: list[dict] = []
         files = asyncio.run(
             client.retrieve(
                 owner=owner,
                 repo=repo,
-                question=MANIFEST_SEARCH,
+                manifests_only=True,
+                unretrieved=unretrieved,
                 max_files=30,
                 visibility=visibility,
                 token=token,
@@ -44,6 +39,11 @@ def run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:
         )
 
     parsed = parse_dependency_manifests(files)
+    if not parsed["manifests"] and unretrieved:
+        raise RuntimeError(
+            "No dependency manifest could be read: "
+            + "; ".join(f"{item['path']} ({item['reason']})" for item in unretrieved[:5])
+        )
     if not parsed["manifests"]:
         raise RuntimeError(
             "No supported dependency manifest was found. Supported files are "
@@ -65,4 +65,5 @@ def run_dependency_scan(repo_url: str, visibility: str = "Public", github_token:
         "packages": parsed["packages"],
         "skipped": parsed["skipped"],
         "scan": scan,
+        "unretrieved": unretrieved,
     }

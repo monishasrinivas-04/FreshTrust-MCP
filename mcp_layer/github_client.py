@@ -28,6 +28,7 @@ from mcp import ClientSession
 from mcp.client.stdio import StdioServerParameters, stdio_client
 
 from config.settings import settings
+from mcp_layer.knowledge_sources.dependency_parser import is_supported_manifest
 from mcp_layer.response_parser import extract_mcp_text
 from security.authorization import (
     authorize_tool,
@@ -50,6 +51,9 @@ IGNORED_PARTS = {
     ".git", ".venv", "venv", "node_modules", "__pycache__", "dist",
     "build", ".next", ".idea",
 }
+# Dependency scans need whole files: a truncated lockfile cannot be parsed.
+MAX_MANIFEST_BYTES = 5_000_000
+MAX_MANIFEST_DIRECTORIES = 200
 SCOPE_INPUT_PATTERN = re.compile(r"(?<!\S)(?:repo|org|user):", re.IGNORECASE)
 
 
@@ -586,10 +590,97 @@ async def _fetch_files_with_session(
     return await asyncio.gather(*(enrich(item) for item in files))
 
 
-async def _retrieve_private_async(owner, repo, question, max_files, token):
+def _not_retrieved(unretrieved: Optional[list], path: str, reason: str) -> None:
+    if unretrieved is not None:
+        unretrieved.append({"path": path, "reason": reason})
+
+
+def _directory_entries(text: str) -> List[Dict[str, Any]]:
+    try:
+        payload = json.loads(text)
+    except (json.JSONDecodeError, TypeError):
+        return []
+    return [
+        item for item in _walk_json(payload)
+        if isinstance(item, dict)
+        and item.get("type") in {"file", "dir", "symlink", "submodule"}
+        and isinstance(item.get("path"), str)
+    ]
+
+
+async def _fetch_manifests_with_session(
+    session: Any, owner: str, repo: str, max_files: int,
+    unretrieved: Optional[list] = None,
+):
+    """Find manifests by listing directories with get_file_contents.
+
+    Code search is not used: it cannot express the list of manifest names
+    and does not return every file.
+    """
+    async def call(path):
+        args = {"owner": owner, "repo": repo, "path": path}
+        authorize_tool("get_file_contents", args, owner, repo)
+        result = await session.call_tool("get_file_contents", arguments=args)
+        if getattr(result, "isError", False):
+            _raise_if_auth_challenge(_text(result))
+            return None
+        return result
+
+    manifests: List[str] = []
+    pending = ["/"]
+    listed = 0
+    while pending and listed < MAX_MANIFEST_DIRECTORIES:
+        directory = pending.pop(0)
+        listed += 1
+        result = await call(directory)
+        entries = _directory_entries(_text(result)) if result is not None else []
+        if not entries:
+            if directory == "/":
+                raise RuntimeError("GitHub MCP did not return a repository directory listing.")
+            _not_retrieved(unretrieved, directory, "Directory could not be listed.")
+            continue
+        for entry in entries:
+            path = entry["path"].strip("/")
+            if any(part.lower() in IGNORED_PARTS for part in path.split("/")):
+                continue
+            if entry["type"] == "dir":
+                pending.append(path)
+            elif is_supported_manifest(path):
+                manifests.append(path)
+
+    for directory in pending:
+        _not_retrieved(unretrieved, directory, "Directory limit reached before it was searched.")
+
+    manifests.sort(key=lambda path: (path.count("/"), path.lower()))
+    for path in manifests[max_files:]:
+        _not_retrieved(unretrieved, path, "Manifest file-count limit reached.")
+
+    files = []
+    for path in manifests[:max_files]:
+        result = await call(path)
+        if result is None:
+            _not_retrieved(unretrieved, path, "Manifest could not be read.")
+            continue
+        # The server returns a link instead of content for large files.
+        if any(getattr(block, "type", None) == "resource_link"
+               for block in getattr(result, "content", None) or []):
+            _not_retrieved(unretrieved, path, "Manifest is too large for GitHub MCP to return.")
+            continue
+        content = _clean_file_text(_text(result))
+        if content:
+            files.append({"path": path, "content": content})
+    return files
+
+
+async def _retrieve_private_async(owner, repo, question, max_files, token,
+                                  manifests_only=False, unretrieved=None):
     async with stdio_client(_server_parameters(token=token)) as (read_stream, write_stream):
         async with ClientSession(read_stream, write_stream) as session:
             await session.initialize()
+            if manifests_only:
+                return await _fetch_manifests_with_session(
+                    session, owner, repo, max_files, unretrieved
+                )
             return await _fetch_files_with_session(
                 session, owner, repo, question, max_files, token=token
             )
@@ -617,7 +708,14 @@ class GitHubMCPClient:
         max_files: int = 6,
         visibility: str = "Public",
         token: Optional[str] = None,
+        manifests_only: bool = False,
+        unretrieved: Optional[list] = None,
     ) -> List[Dict[str, Any]]:
+        """Retrieve repository files.
+
+        With manifests_only=True only dependency manifests are returned, and
+        any that could not be read are appended to ``unretrieved``.
+        """
         validate_repository(owner, repo)
         visibility_value = _normalise_visibility(visibility)
         if not isinstance(max_files, int) or isinstance(max_files, bool) or max_files < 1:
@@ -629,7 +727,10 @@ class GitHubMCPClient:
             if not secret:
                 raise PermissionError("A GitHub PAT is required for a private repository.")
             try:
-                return await _retrieve_private_async(owner, repo, question or "", max_files, secret)
+                return await _retrieve_private_async(
+                    owner, repo, question or "", max_files, secret,
+                    manifests_only, unretrieved,
+                )
             except GitHubMCPAuthenticationRequired:
                 raise
             except Exception as exc:
@@ -676,7 +777,8 @@ class GitHubMCPClient:
         public_token = os.getenv("GITHUB_PUBLIC_TOKEN", "").strip() or None
         try:
             return await asyncio.to_thread(
-                _retrieve_public_sync, owner, repo, question or "", max_files, public_token
+                _retrieve_public_sync, owner, repo, question or "", max_files, public_token,
+                manifests_only, unretrieved,
             )
         except Exception as api_exc:
             api_detail = " ".join(str(api_exc).split())
@@ -695,6 +797,9 @@ class GitHubMCPClient:
                 api_detail[:400] or "No exception detail was provided.",
             )
 
+            if unretrieved is not None:
+                unretrieved.clear()  # the fallback reports its own gaps
+
             try:
                 files = await asyncio.to_thread(
                     _retrieve_public_git_cli_sync,
@@ -702,6 +807,8 @@ class GitHubMCPClient:
                     repo,
                     question or "",
                     max_files,
+                    manifests_only,
+                    unretrieved,
                 )
                 log.info(
                     "Git CLI fallback retrieved %d files from public repository %s/%s.",
@@ -937,7 +1044,7 @@ def _attach_commit_metadata(owner: str, repo: str, file_item: Dict[str, Any],
     }
 
 
-def _github_raw_text(url: str) -> str:
+def _github_raw_text(url: str, max_bytes: Optional[int] = None) -> str:
     request = Request(
         url,
         headers={"User-Agent": "FreshTrust-MCP", "Accept": "text/plain"},
@@ -945,7 +1052,8 @@ def _github_raw_text(url: str) -> str:
     )
     try:
         with urlopen(request, timeout=settings.github_mcp_timeout_seconds) as response:
-            return response.read(settings.max_file_chars + 1).decode("utf-8", errors="replace")
+            limit = max_bytes or settings.max_file_chars
+            return response.read(limit + 1).decode("utf-8", errors="replace")
     except HTTPError as exc:
         if exc.code == 404:
             return ""
@@ -959,6 +1067,8 @@ def _retrieve_public_git_cli_sync(
     repo: str,
     question: str,
     max_files: int,
+    manifests_only: bool = False,
+    unretrieved: Optional[list] = None,
 ) -> List[Dict[str, Any]]:
     """
     Retrieve a public repository using a shallow Git clone.
@@ -1105,10 +1215,14 @@ def _retrieve_public_git_cli_sync(
             manifest_name = path.rsplit("/", 1)[-1].lower()
 
             if (
-                suffix in SUPPORTED_SUFFIXES
+                is_supported_manifest(path) if manifests_only
+                else suffix in SUPPORTED_SUFFIXES
                 or manifest_name in {"pipfile.lock", "poetry.lock"}
             ):
                 candidates.append(path)
+
+        if not candidates and manifests_only:
+            return []
 
         if not candidates:
             raise RuntimeError(
@@ -1150,6 +1264,9 @@ def _retrieve_public_git_cli_sync(
         selected_paths = [
             path for _, path in ranked_paths[:max_files]
         ]
+        if manifests_only:
+            for _, path in ranked_paths[max_files:]:
+                _not_retrieved(unretrieved, path, "Manifest file-count limit reached.")
 
         files: List[Dict[str, Any]] = []
         repository_root = repository_dir.resolve()
@@ -1173,10 +1290,17 @@ def _retrieve_public_git_cli_sync(
                     encoding="utf-8",
                     errors="replace",
                 ) as source_file:
+                    limit = MAX_MANIFEST_BYTES if manifests_only else settings.max_file_chars
                     content = source_file.read(
-                        settings.max_file_chars
-                    ).strip()
+                        limit + 1 if manifests_only else limit
+                    )
+                if manifests_only and len(content) > limit:
+                    _not_retrieved(unretrieved, path, "Manifest exceeds the size limit.")
+                    continue
+                content = content.strip()
             except (OSError, RuntimeError, ValueError):
+                if manifests_only:
+                    _not_retrieved(unretrieved, path, "Manifest could not be read.")
                 continue
 
             if not content:
@@ -1196,7 +1320,7 @@ def _retrieve_public_git_cli_sync(
                 }
             )
 
-        if not files:
+        if not files and not manifests_only:
             raise RuntimeError(
                 f"Git CLI cloned public repository {owner}/{repo}, but no "
                 "readable supported source files could be extracted."
@@ -1208,6 +1332,8 @@ def _retrieve_public_git_cli_sync(
 def _retrieve_public_sync(
     owner: str, repo: str, question: str, max_files: int,
     token: Optional[str] = None,
+    manifests_only: bool = False,
+    unretrieved: Optional[list] = None,
 ):
     """
     Public repository retrieval using an optional token for GitHub REST API calls.
@@ -1240,8 +1366,17 @@ def _retrieve_public_sync(
             continue
         suffix = "." + path.rsplit(".", 1)[-1].lower() if "." in path else ""
         manifest_name = path.rsplit("/", 1)[-1].lower()
-        if suffix in SUPPORTED_SUFFIXES or manifest_name in {"pipfile.lock", "poetry.lock"}:
+        if (
+            is_supported_manifest(path) if manifests_only
+            else suffix in SUPPORTED_SUFFIXES or manifest_name in {"pipfile.lock", "poetry.lock"}
+        ):
             candidates.append(path)
+
+    if manifests_only and tree_payload.get("truncated"):
+        _not_retrieved(unretrieved, "(repository tree)", "GitHub truncated the file listing.")
+
+    if not candidates and manifests_only:
+        return []
 
     if not candidates:
         raise RuntimeError(f"No supported source files were found in {owner}/{repo}.")
@@ -1258,6 +1393,9 @@ def _retrieve_public_sync(
 
     ranked_paths.sort(key=lambda item: (-item[0], item[1].count("/"), item[1].lower()))
     selected_paths = [path for _, path in ranked_paths[:max_files]]
+    if manifests_only:
+        for _, path in ranked_paths[max_files:]:
+            _not_retrieved(unretrieved, path, "Manifest file-count limit reached.")
 
     raw_root = (
         f"https://raw.githubusercontent.com/{quote(owner)}/{quote(repo)}/"
@@ -1266,7 +1404,16 @@ def _retrieve_public_sync(
 
     def fetch(path):
         encoded_path = "/".join(quote(part, safe="") for part in path.split("/"))
-        content = _github_raw_text(f"{raw_root}/{encoded_path}")
+        url = f"{raw_root}/{encoded_path}"
+        if manifests_only:
+            content = _github_raw_text(url, MAX_MANIFEST_BYTES)
+            if len(content) > MAX_MANIFEST_BYTES:
+                _not_retrieved(unretrieved, path, "Manifest exceeds the size limit.")
+                return None
+            # The scan does not use commit metadata, so no extra API call.
+            content = content.strip()
+            return {"path": path, "content": content} if content else None
+        content = _github_raw_text(url)
         # Public source text is data; do not run MCP OAuth-challenge detection on it.
         content = (content[:settings.max_file_chars] or "").strip()
         if not content:
@@ -1279,7 +1426,7 @@ def _retrieve_public_sync(
     with ThreadPoolExecutor(max_workers=min(6, max(1, len(selected_paths)))) as pool:
         files = [item for item in pool.map(fetch, selected_paths) if item]
 
-    if not files:
+    if not files and not manifests_only:
         raise RuntimeError(f"No readable files could be retrieved from public repository {owner}/{repo}.")
     return files
 
