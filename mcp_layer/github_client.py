@@ -87,6 +87,9 @@ def _is_pat_authentication_failure(error: BaseException) -> bool:
         )
 
     message = " ".join(str(error).lower().split())
+    if "rate limit" in message or "rate_limit" in message:
+        return False
+
     explicit_markers = (
         "bad credentials",
         "invalid token",
@@ -99,6 +102,7 @@ def _is_pat_authentication_failure(error: BaseException) -> bool:
         "status code 401",
         "status: 401",
         "unauthorized",
+        "resource not accessible by integration",
     )
     return any(marker in message for marker in explicit_markers)
 
