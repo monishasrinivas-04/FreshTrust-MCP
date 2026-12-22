@@ -14,6 +14,7 @@ from mcp_layer.github_client import (
         "HTTP 401: Requires authentication",
         "The supplied token has expired",
         "Unauthorized: invalid token",
+        "Resource not accessible by integration",
     ],
 )
 def test_explicit_github_pat_rejections_are_classified(message):
@@ -26,7 +27,6 @@ def test_explicit_github_pat_rejections_are_classified(message):
         "Repository not found",
         "GitHub rate limit exceeded (429)",
         "The requested file could not be read",
-        "Resource not accessible by integration",
     ],
 )
 def test_non_auth_errors_are_not_misclassified(message):
