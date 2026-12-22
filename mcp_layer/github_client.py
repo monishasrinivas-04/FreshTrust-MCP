@@ -595,82 +595,175 @@ def _not_retrieved(unretrieved: Optional[list], path: str, reason: str) -> None:
         unretrieved.append({"path": path, "reason": reason})
 
 
-def _directory_entries(text: str) -> List[Dict[str, Any]]:
+
+def _directory_entries(text: str) -> Optional[List[Dict[str, Any]]]:
+    """Parse a GitHub MCP directory listing.
+
+    Returns [] for a valid empty listing and None for an invalid response.
+    """
     try:
         payload = json.loads(text)
     except (json.JSONDecodeError, TypeError):
-        return []
-    return [
-        item for item in _walk_json(payload)
-        if isinstance(item, dict)
-        and item.get("type") in {"file", "dir", "symlink", "submodule"}
-        and isinstance(item.get("path"), str)
-    ]
+        return None
+
+    valid_types = {"file", "dir", "symlink", "submodule"}
+
+    if isinstance(payload, list):
+        if not all(isinstance(item, dict) for item in payload):
+            return None
+
+        if not payload:
+            return []
+
+        entries = [
+            item for item in payload
+            if item.get("type") in valid_types
+            and isinstance(item.get("path"), str)
+        ]
+
+        return entries if len(entries) == len(payload) else None
+
+    if isinstance(payload, dict):
+        entries = [
+            item for item in _walk_json(payload)
+            if isinstance(item, dict)
+            and item.get("type") in valid_types
+            and isinstance(item.get("path"), str)
+        ]
+
+        if entries:
+            return entries
+
+        # Recognize explicitly empty directory-listing containers.
+        for key in ("items", "entries", "files", "content"):
+            if isinstance(payload.get(key), list) and not payload[key]:
+                return []
+
+    return None
+
 
 
 async def _fetch_manifests_with_session(
-    session: Any, owner: str, repo: str, max_files: int,
+    session: Any,
+    owner: str,
+    repo: str,
+    max_files: int,
     unretrieved: Optional[list] = None,
 ):
-    """Find manifests by listing directories with get_file_contents.
+    """Discover and retrieve dependency manifests through GitHub MCP."""
 
-    Code search is not used: it cannot express the list of manifest names
-    and does not return every file.
-    """
     async def call(path):
         args = {"owner": owner, "repo": repo, "path": path}
         authorize_tool("get_file_contents", args, owner, repo)
-        result = await session.call_tool("get_file_contents", arguments=args)
+
+        result = await session.call_tool(
+            "get_file_contents",
+            arguments=args,
+        )
+
         if getattr(result, "isError", False):
             _raise_if_auth_challenge(_text(result))
             return None
+
         return result
 
     manifests: List[str] = []
     pending = ["/"]
     listed = 0
+
     while pending and listed < MAX_MANIFEST_DIRECTORIES:
         directory = pending.pop(0)
         listed += 1
+
         result = await call(directory)
-        entries = _directory_entries(_text(result)) if result is not None else []
-        if not entries:
+        entries = (
+            _directory_entries(_text(result))
+            if result is not None
+            else None
+        )
+
+        if entries is None:
             if directory == "/":
-                raise RuntimeError("GitHub MCP did not return a repository directory listing.")
-            _not_retrieved(unretrieved, directory, "Directory could not be listed.")
+                raise RuntimeError(
+                    "GitHub MCP did not return a valid repository directory listing."
+                )
+
+            _not_retrieved(
+                unretrieved,
+                directory,
+                "Directory listing failed or returned an invalid response.",
+            )
             continue
+
+        if not entries:
+            continue
+
         for entry in entries:
             path = entry["path"].strip("/")
-            if any(part.lower() in IGNORED_PARTS for part in path.split("/")):
+
+            if any(
+                part.lower() in IGNORED_PARTS
+                for part in path.split("/")
+            ):
                 continue
+
             if entry["type"] == "dir":
                 pending.append(path)
             elif is_supported_manifest(path):
                 manifests.append(path)
 
     for directory in pending:
-        _not_retrieved(unretrieved, directory, "Directory limit reached before it was searched.")
+        _not_retrieved(
+            unretrieved,
+            directory,
+            "Directory limit reached before it was searched.",
+        )
 
-    manifests.sort(key=lambda path: (path.count("/"), path.lower()))
+    manifests = sorted(
+        set(manifests),
+        key=lambda path: (path.count("/"), path.lower()),
+    )
+
     for path in manifests[max_files:]:
-        _not_retrieved(unretrieved, path, "Manifest file-count limit reached.")
+        _not_retrieved(
+            unretrieved,
+            path,
+            "Manifest file-count limit reached.",
+        )
 
     files = []
+
     for path in manifests[:max_files]:
         result = await call(path)
-        if result is None:
-            _not_retrieved(unretrieved, path, "Manifest could not be read.")
-            continue
-        # The server returns a link instead of content for large files.
-        if any(getattr(block, "type", None) == "resource_link"
-               for block in getattr(result, "content", None) or []):
-            _not_retrieved(unretrieved, path, "Manifest is too large for GitHub MCP to return.")
-            continue
-        content = _clean_file_text(_text(result))
-        if content:
-            files.append({"path": path, "content": content})
-    return files
 
+        if result is None:
+            _not_retrieved(
+                unretrieved,
+                path,
+                "Manifest could not be read.",
+            )
+            continue
+
+        if any(
+            getattr(block, "type", None) == "resource_link"
+            for block in getattr(result, "content", None) or []
+        ):
+            _not_retrieved(
+                unretrieved,
+                path,
+                "Manifest is too large for GitHub MCP to return.",
+            )
+            continue
+
+        content = _clean_file_text(_text(result))
+
+        # Empty manifests are valid retrieved files.
+        files.append({
+            "path": path,
+            "content": content,
+        })
+
+    return files
 
 async def _retrieve_private_async(owner, repo, question, max_files, token,
                                   manifests_only=False, unretrieved=None):
@@ -1044,22 +1137,47 @@ def _attach_commit_metadata(owner: str, repo: str, file_item: Dict[str, Any],
     }
 
 
-def _github_raw_text(url: str, max_bytes: Optional[int] = None) -> str:
+def _github_raw_text(
+    url: str,
+    max_bytes: Optional[int] = None,
+    raise_on_404: bool = False,
+) -> str:
     request = Request(
         url,
-        headers={"User-Agent": "FreshTrust-MCP", "Accept": "text/plain"},
+        headers={
+            "User-Agent": "FreshTrust-MCP",
+            "Accept": "text/plain",
+        },
         method="GET",
     )
+
     try:
-        with urlopen(request, timeout=settings.github_mcp_timeout_seconds) as response:
+        with urlopen(
+            request,
+            timeout=settings.github_mcp_timeout_seconds,
+        ) as response:
             limit = max_bytes or settings.max_file_chars
-            return response.read(limit + 1).decode("utf-8", errors="replace")
+            return response.read(limit + 1).decode(
+                "utf-8",
+                errors="replace",
+            )
+
     except HTTPError as exc:
         if exc.code == 404:
+            if raise_on_404:
+                raise FileNotFoundError(
+                    "Public repository file was not found."
+                ) from None
             return ""
-        raise RuntimeError(f"Public file download failed with HTTP {exc.code}.") from None
+
+        raise RuntimeError(
+            f"Public file download failed with HTTP {exc.code}."
+        ) from None
+
     except (URLError, TimeoutError) as exc:
-        raise RuntimeError(f"Could not download public repository file ({type(exc).__name__}).") from None
+        raise RuntimeError(
+            f"Could not download public repository file ({type(exc).__name__})."
+        ) from None
 
 
 def _retrieve_public_git_cli_sync(
@@ -1403,23 +1521,54 @@ def _retrieve_public_sync(
     )
 
     def fetch(path):
-        encoded_path = "/".join(quote(part, safe="") for part in path.split("/"))
+        encoded_path = "/".join(
+            quote(part, safe="")
+            for part in path.split("/")
+        )
         url = f"{raw_root}/{encoded_path}"
+
         if manifests_only:
-            content = _github_raw_text(url, MAX_MANIFEST_BYTES)
-            if len(content) > MAX_MANIFEST_BYTES:
-                _not_retrieved(unretrieved, path, "Manifest exceeds the size limit.")
+            try:
+                content = _github_raw_text(
+                    url,
+                    MAX_MANIFEST_BYTES,
+                    raise_on_404=True,
+                )
+            except FileNotFoundError:
+                _not_retrieved(
+                    unretrieved,
+                    path,
+                    "Manifest file was not found in the repository.",
+                )
                 return None
-            # The scan does not use commit metadata, so no extra API call.
-            content = content.strip()
-            return {"path": path, "content": content} if content else None
+
+            if len(content.encode("utf-8")) > MAX_MANIFEST_BYTES:
+                _not_retrieved(
+                    unretrieved,
+                    path,
+                    "Manifest exceeds the size limit.",
+                )
+                return None
+
+            return {
+                "path": path,
+                "content": content.strip(),
+            }
+
         content = _github_raw_text(url)
-        # Public source text is data; do not run MCP OAuth-challenge detection on it.
         content = (content[:settings.max_file_chars] or "").strip()
+
         if not content:
             return None
+
         return _attach_commit_metadata(
-            owner, repo, {"path": path, "content": content}, token=token
+            owner,
+            repo,
+            {
+                "path": path,
+                "content": content,
+            },
+            token=token,
         )
 
     # Bound concurrent file downloads and per-file commit metadata requests.

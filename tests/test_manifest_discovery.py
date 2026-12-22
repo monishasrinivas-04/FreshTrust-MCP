@@ -28,8 +28,13 @@ def fake_public(monkeypatch, files):
         return {"tree": [{"type": "blob", "path": path} for path in files]}
 
     monkeypatch.setattr(gc, "_github_json", api)
-    monkeypatch.setattr(gc, "_github_raw_text",
-                        lambda url, max_bytes=None: files[url.split("/main/", 1)[1]])
+    monkeypatch.setattr(
+    gc,
+    "_github_raw_text",
+    lambda url, max_bytes=None, **kwargs: files[
+        url.split("/main/", 1)[1]
+    ],
+)
 
 
 def scan_public(max_files=30):
