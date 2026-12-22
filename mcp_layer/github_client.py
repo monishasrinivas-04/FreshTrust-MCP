@@ -74,6 +74,49 @@ class GitHubMCPAuthenticationRequired(RuntimeError):
         self.authorization_url = authorization_url
 
 
+class GitHubPATAuthenticationFailed(PermissionError):
+    """Raised when GitHub explicitly rejects a request-scoped private-repo PAT."""
+
+
+def _is_pat_authentication_failure(error: BaseException) -> bool:
+    """Recognize explicit GitHub credential rejection, not generic access errors."""
+    if isinstance(error, BaseExceptionGroup):
+        return any(
+            _is_pat_authentication_failure(child)
+            for child in error.exceptions
+        )
+
+    message = " ".join(str(error).lower().split())
+    if "rate limit" in message or "rate_limit" in message:
+        return False
+
+    explicit_markers = (
+        "bad credentials",
+        "invalid token",
+        "token has expired",
+        "token expired",
+        "expired token",
+        "authentication failed",
+        "requires authentication",
+        "http 401",
+        "status code 401",
+        "status: 401",
+        "unauthorized",
+        "resource not accessible by integration",
+    )
+    return any(marker in message for marker in explicit_markers)
+
+
+def _raise_if_pat_authentication_failure(value: Any) -> None:
+    """Raise a typed error when GitHub explicitly reports invalid credentials."""
+    error = RuntimeError(str(value))
+    if _is_pat_authentication_failure(error):
+        raise GitHubPATAuthenticationFailed(
+            "GitHub rejected the supplied PAT. Verify that it is valid, "
+            "unexpired, and has repository read access."
+        ) from None
+
+
 def _normalise_visibility(visibility: Optional[str]) -> str:
     value = (visibility or "").strip().lower()
     if value not in {"public", "private"}:
@@ -557,7 +600,9 @@ async def _fetch_files_with_session(
         authorize_tool("search_code", args, owner, repo)
         search_result = await session.call_tool("search_code", arguments=args)
         if getattr(search_result, "isError", False):
-            _raise_if_auth_challenge(_text(search_result))
+            search_error = _text(search_result)
+            _raise_if_auth_challenge(search_error)
+            _raise_if_pat_authentication_failure(search_error)
             raise RuntimeError("GitHub MCP code search failed.")
         paths.extend(_extract_paths(_text(search_result)))
     if not paths:
@@ -569,7 +614,9 @@ async def _fetch_files_with_session(
         authorize_tool("get_file_contents", args, owner, repo)
         result = await session.call_tool("get_file_contents", arguments=args)
         if getattr(result, "isError", False):
-            _raise_if_auth_challenge(_text(result))
+            file_error = _text(result)
+            _raise_if_auth_challenge(file_error)
+            _raise_if_pat_authentication_failure(file_error)
             return None
         content = _clean_file_text(_text(result))
         if not content:
@@ -578,7 +625,10 @@ async def _fetch_files_with_session(
 
     fetched = await asyncio.gather(*(fetch_one(path) for path in paths), return_exceptions=True)
     for item in fetched:
-        if isinstance(item, GitHubMCPAuthenticationRequired):
+        if isinstance(
+            item,
+            (GitHubMCPAuthenticationRequired, GitHubPATAuthenticationFailed),
+        ):
             raise item
     files = [item for item in fetched if isinstance(item, dict)]
     if not files:
@@ -835,9 +885,22 @@ class GitHubMCPClient:
                     owner, repo, question or "", max_files, secret,
                     manifests_only, unretrieved,
                 )
-            except GitHubMCPAuthenticationRequired:
+            except (GitHubMCPAuthenticationRequired, GitHubPATAuthenticationFailed):
                 raise
             except Exception as exc:
+                if _is_pat_authentication_failure(exc):
+                    # Keep invalid/expired PATs distinct from genuine retrieval
+                    # failures so reliability metrics do not count auth rejection.
+                    log.info(
+                        "Private GitHub PAT was rejected for %s/%s (%s).",
+                        owner,
+                        repo,
+                        type(exc).__name__,
+                    )
+                    raise GitHubPATAuthenticationFailed(
+                        "GitHub rejected the supplied PAT. Verify that it is "
+                        "valid, unexpired, and has repository read access."
+                    ) from None
 
                 def describe_exception(error):
                     if isinstance(error, BaseExceptionGroup):

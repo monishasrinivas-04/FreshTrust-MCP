@@ -57,3 +57,40 @@ def test_mismatched_chunk_and_score_counts_are_rejected():
 def test_non_finite_similarity_is_rejected():
     with pytest.raises(ValueError):
         combine_scores([{"path": "a.py"}], [float("nan")])
+
+
+
+def test_lexical_score_can_rescue_exact_identifier_match():
+    chunks = [
+        {"path": "generic.py", "freshness_score": 100},
+        {"path": "github_client.py", "freshness_score": 100},
+    ]
+
+    ranked = combine_scores(
+        chunks,
+        [0.70, 0.60],
+        lexical_scores=[0.0, 5.0],
+    )
+
+    assert ranked[0]["path"] == "github_client.py"
+    assert ranked[0]["semantic_similarity"] == pytest.approx(0.60)
+    assert ranked[0]["lexical_score"] == pytest.approx(1.0)
+    assert ranked[0]["hybrid_score"] == pytest.approx(0.68)
+
+
+def test_invalid_lexical_score_count_is_rejected():
+    with pytest.raises(ValueError):
+        combine_scores(
+            [{"path": "a.py"}],
+            [0.5],
+            lexical_scores=[],
+        )
+
+
+def test_non_finite_lexical_score_is_rejected():
+    with pytest.raises(ValueError):
+        combine_scores(
+            [{"path": "a.py"}],
+            [0.5],
+            lexical_scores=[float("inf")],
+        )

@@ -15,6 +15,61 @@ from rag.reranker import combine_scores
 logger = logging.getLogger(__name__)
 
 
+def _bm25_scores(query, chunks):
+    """Compute deterministic BM25 scores over retrieved repository chunks."""
+    import math
+    import re
+    from collections import Counter
+
+    token_pattern = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]*|\d+")
+    query_terms = token_pattern.findall(str(query).lower())
+    documents = [
+        token_pattern.findall(
+            (str(item.get("path", "")) + " " + str(item.get("text", ""))).lower()
+        )
+        for item in chunks
+    ]
+
+    if not query_terms or not documents:
+        return np.zeros(len(documents), dtype=np.float32)
+
+    frequencies = [Counter(document) for document in documents]
+    lengths = [len(document) for document in documents]
+    average_length = sum(lengths) / max(1, len(lengths))
+    document_count = len(documents)
+    k1 = 1.5
+    b = 0.75
+    scores = np.zeros(document_count, dtype=np.float32)
+
+    for term in set(query_terms):
+        document_frequency = sum(
+            1 for counts in frequencies if counts.get(term, 0) > 0
+        )
+        inverse_document_frequency = math.log(
+            1.0 + (
+                document_count - document_frequency + 0.5
+            ) / (document_frequency + 0.5)
+        )
+
+        for index, counts in enumerate(frequencies):
+            term_frequency = counts.get(term, 0)
+            if not term_frequency:
+                continue
+
+            length_norm = (
+                1.0 - b
+                + b * lengths[index] / max(1.0, average_length)
+            )
+            denominator = term_frequency + k1 * length_norm
+            scores[index] += (
+                inverse_document_frequency
+                * term_frequency * (k1 + 1.0)
+                / denominator
+            )
+
+    return scores
+
+
 def rank_repository(
     question,
     files,
@@ -92,16 +147,35 @@ def rank_repository(
             texts,
         )
 
-    ranked = combine_scores(
+    lexical_scores = _bm25_scores(question, chunks)
+
+    ranked_chunks = combine_scores(
         chunks,
         similarities,
-    )[:max(1, int(top_k))]
+        lexical_scores=lexical_scores,
+    )
+
+    # The evaluation unit is unique repository files. Select the best chunk
+    # from each file so top-k retrieval and file-level Precision/Recall use
+    # the same unit instead of filling the result with duplicate chunks.
+    ranked = []
+    seen_paths = set()
+    for item in ranked_chunks:
+        path = str(item.get("path", "")).replace("\\", "/").lower()
+        if not path or path in seen_paths:
+            continue
+        seen_paths.add(path)
+        ranked.append(item)
+        if len(ranked) >= max(1, int(top_k)):
+            break
 
     return ranked, {
         "embedding_and_ranking_seconds": (
             time.perf_counter() - start
         ),
         "embedding_mode": embedding_mode,
+        "ranking_mode": "hybrid_semantic_bm25",
         "chunks_processed": len(chunks),
+        "unique_files_returned": len(ranked),
         "embedding_cache_enabled": cache_embeddings,
     }
