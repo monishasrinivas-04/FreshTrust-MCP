@@ -34,8 +34,8 @@ def test_bm25_returns_zero_scores_for_empty_query():
 def test_rank_repository_returns_distinct_files(monkeypatch):
     import rag.retriever as retriever
 
-    first_file = "\\n".join(["alpha evidence"] * 170)
-    second_file = "\\n".join(["alpha supporting evidence"] * 80)
+    first_file = "\n".join(["alpha evidence"] * 170)
+    second_file = "\n".join(["alpha supporting evidence"] * 80)
 
     def fake_embed_texts(texts, use_cache=True):
         # Query first, then three chunks from file A, then one from file B.
