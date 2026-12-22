@@ -32,7 +32,12 @@ from evaluation.metrics import (
     record_human_review,
     dashboard_summary,
 )
-from mcp_layer.github_client import GitHubMCPClient, close_public_mcp
+from mcp_layer.github_client import (
+    GitHubMCPClient,
+    GitHubMCPAuthenticationRequired,
+    GitHubPATAuthenticationFailed,
+    close_public_mcp,
+)
 from security.redaction import redact
 from security.email_approval import (
     create_pending_approval, send_approval_email, get_approval_page,
@@ -48,6 +53,14 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 DEFAULT_TOP_K = 5
+
+# Suppress accidental repeated submissions for the same request. This is an
+# in-process guard; it does not replace the one-time private email approval.
+_ACTIVE_ANALYSIS_REQUESTS = set()
+_RECENT_ANALYSIS_REQUESTS = {}
+_ACTIVE_ANALYSIS_LOCK = threading.Lock()
+_DUPLICATE_SUBMISSION_COOLDOWN_SECONDS = 3.0
+_ANALYSIS_OUTPUT_COUNT = 18
 
 logging.basicConfig(
     level=logging.INFO,
@@ -620,6 +633,89 @@ def _history_rows():
 # 6. REPOSITORY ANALYSIS
 # --------------------------------------------------
 
+def _prevent_duplicate_analysis(function):
+    """Ignore concurrent or immediately repeated submissions of one request."""
+    def wrapped(
+        public_repo_url,
+        visibility,
+        github_token,
+        private_repository,
+        question,
+        expected_relevant_files,
+        private_approval,
+    ):
+        visibility_value = str(visibility or "Public")
+        repository_value = (
+            str(private_repository or "").strip()
+            if visibility_value == "Private"
+            else str(public_repo_url or "").strip()
+        )
+        token_fingerprint = (
+            hashlib.sha256(
+                str(github_token or "").strip().encode("utf-8")
+            ).hexdigest()
+            if visibility_value == "Private"
+            else ""
+        )
+        fingerprint_source = "\\0".join((
+            visibility_value,
+            repository_value,
+            str(question or "").strip(),
+            token_fingerprint,
+        ))
+        request_fingerprint = hashlib.sha256(
+            fingerprint_source.encode("utf-8")
+        ).hexdigest()
+        now = time.monotonic()
+
+        with _ACTIVE_ANALYSIS_LOCK:
+            previous_time = _RECENT_ANALYSIS_REQUESTS.get(
+                request_fingerprint
+            )
+            is_active = request_fingerprint in _ACTIVE_ANALYSIS_REQUESTS
+            is_recent = (
+                previous_time is not None
+                and now - previous_time
+                < _DUPLICATE_SUBMISSION_COOLDOWN_SECONDS
+            )
+
+            if is_active or is_recent:
+                logger.info(
+                    "Ignored duplicate in-flight/recent repository analysis submission."
+                )
+                return tuple(
+                    gr.skip() for _ in range(_ANALYSIS_OUTPUT_COUNT)
+                )
+
+            _ACTIVE_ANALYSIS_REQUESTS.add(request_fingerprint)
+
+        try:
+            return function(
+                public_repo_url,
+                visibility,
+                github_token,
+                private_repository,
+                question,
+                expected_relevant_files,
+                private_approval,
+            )
+        finally:
+            with _ACTIVE_ANALYSIS_LOCK:
+                _ACTIVE_ANALYSIS_REQUESTS.discard(request_fingerprint)
+                _RECENT_ANALYSIS_REQUESTS[request_fingerprint] = time.monotonic()
+
+                # Bound this lightweight in-memory duplicate guard.
+                cutoff = time.monotonic() - 60.0
+                for key, timestamp in list(_RECENT_ANALYSIS_REQUESTS.items()):
+                    if timestamp < cutoff:
+                        _RECENT_ANALYSIS_REQUESTS.pop(key, None)
+
+    wrapped.__name__ = function.__name__
+    wrapped.__doc__ = function.__doc__
+    return wrapped
+
+
+@_prevent_duplicate_analysis
 def ask(
     public_repo_url,
     visibility,
@@ -829,12 +925,31 @@ def ask(
     except Exception as exc:
         elapsed = time.perf_counter() - run_started
 
-        record_execution(
-            repo_key=repo_key or "invalid-repository",
-            success=False,
-            elapsed_seconds=elapsed,
-            error_type=type(exc).__name__,
+        authentication_rejection = (
+            visibility == "Private"
+            and isinstance(
+                exc,
+                (
+                    GitHubPATAuthenticationFailed,
+                    GitHubMCPAuthenticationRequired,
+                ),
+            )
         )
+
+        if authentication_rejection:
+            # Authentication rejection is not a retrieval/system failure and
+            # must not affect historical execution reliability statistics.
+            logger.info(
+                "Excluded private analysis attempt from reliability metrics: "
+                "GitHub authentication was rejected."
+            )
+        else:
+            record_execution(
+                repo_key=repo_key or "invalid-repository",
+                success=False,
+                elapsed_seconds=elapsed,
+                error_type=type(exc).__name__,
+            )
 
         error_details = "\n".join(describe_error(exc))
         logger.error("Repository analysis failed:\n%s", error_details)
@@ -1097,7 +1212,7 @@ with gr.Blocks(
     )
 
     gr.Markdown(
-        "*The system automatically retrieves the 5 most relevant evidence chunks.*"
+        "*The system ranks evidence using semantic and lexical relevance, returning up to 5 distinct repository files.*"
     )
 
     with gr.Row():
@@ -1333,12 +1448,18 @@ with gr.Blocks(
         fn=ask,
         inputs=inputs,
         outputs=outputs,
+        trigger_mode="once",
+        concurrency_limit=1,
+        concurrency_id="repository-analysis",
     )
 
     question.submit(
         fn=ask,
         inputs=inputs,
         outputs=outputs,
+        trigger_mode="once",
+        concurrency_limit=1,
+        concurrency_id="repository-analysis",
     )
 
 
