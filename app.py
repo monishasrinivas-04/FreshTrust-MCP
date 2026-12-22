@@ -657,11 +657,18 @@ def _prevent_duplicate_analysis(function):
             if visibility_value == "Private"
             else ""
         )
+        approval_id = (
+            str(private_approval.get("request_id", ""))
+            if isinstance(private_approval, dict)
+            else ""
+        )
         fingerprint_source = "\\0".join((
             visibility_value,
             repository_value,
             str(question or "").strip(),
+            str(expected_relevant_files or "").strip(),
             token_fingerprint,
+            approval_id,
         ))
         request_fingerprint = hashlib.sha256(
             fingerprint_source.encode("utf-8")
