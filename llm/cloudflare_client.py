@@ -92,6 +92,147 @@ def _post_with_one_adaptive_retry(url, headers, payload):
     raise InferenceUnavailable("Cloudflare inference did not return a response.")
 
 
+def _stream_completion(url, headers, payload, on_token):
+    """Stream Cloudflare SSE completion chunks and return the complete answer."""
+    started = time.perf_counter()
+    current_payload = dict(payload)
+    current_payload["stream"] = True
+
+    answer_parts = []
+    attempts = 0
+    finish_reason = None
+    usage = {}
+
+    for attempt in range(2):
+        attempts += 1
+
+        try:
+            with requests.post(
+                url,
+                headers=headers,
+                json=current_payload,
+                timeout=REQUEST_TIMEOUT,
+                stream=True,
+            ) as response:
+
+                if response.status_code in RETRYABLE_STATUS_CODES:
+                    if attempt == 0 and not answer_parts:
+                        logger.warning(
+                            "Cloudflare streaming returned HTTP %s; "
+                            "retrying once with a smaller request.",
+                            response.status_code,
+                        )
+                        current_payload = _smaller_payload(current_payload)
+                        time.sleep(2)
+                        continue
+
+                if response.status_code in (401, 402, 403):
+                    raise InferenceUnavailable(
+                        "Cloudflare inference is unauthorized or unavailable. "
+                        "Check token permissions and account configuration."
+                    )
+
+                if response.status_code == 429:
+                    raise InferenceUnavailable(
+                        "Cloudflare rate limit or quota reached. "
+                        "Retry after the limit resets."
+                    )
+
+                if not response.ok:
+                    raise InferenceUnavailable(
+                        f"Cloudflare streaming returned HTTP "
+                        f"{response.status_code}."
+                    )
+
+                for line in response.iter_lines(decode_unicode=True):
+                    if not line:
+                        continue
+
+                    if isinstance(line, bytes):
+                        line = line.decode("utf-8", errors="replace")
+
+                    if not line.startswith("data:"):
+                        continue
+
+                    data_text = line[5:].strip()
+
+                    if data_text == "[DONE]":
+                        break
+
+                    try:
+                        event = json.loads(data_text)
+                    except ValueError:
+                        continue
+
+                    event_usage = event.get("usage")
+                    if isinstance(event_usage, dict):
+                        usage.update(event_usage)
+
+                    choices = event.get("choices") or []
+                    if not choices:
+                        continue
+
+                    choice = choices[0]
+                    if not isinstance(choice, dict):
+                        continue
+
+                    finish_reason = (
+                        choice.get("finish_reason") or finish_reason
+                    )
+
+                    delta = choice.get("delta") or {}
+                    content = delta.get("content")
+
+                    chunk = _extract_text(content)
+
+                    if chunk:
+                        answer_parts.append(chunk)
+
+                        # Redact the complete accumulated text rather than
+                        # individual chunks, preventing secrets split across
+                        # chunk boundaries from appearing in the UI.
+                        accumulated = redact("".join(answer_parts))
+                        on_token(accumulated)
+
+            answer = redact("".join(answer_parts).strip())
+
+            if not answer:
+                raise InferenceUnavailable(
+                    "Cloudflare returned an empty streaming answer."
+                )
+
+            return (
+                answer,
+                time.perf_counter() - started,
+                attempts,
+                finish_reason,
+                usage,
+            )
+
+        except requests.Timeout:
+            if attempt == 0 and not answer_parts:
+                logger.warning(
+                    "Cloudflare streaming timed out before producing text; "
+                    "retrying once with a smaller request."
+                )
+                current_payload = _smaller_payload(current_payload)
+                time.sleep(2)
+                continue
+
+            raise InferenceUnavailable(
+                "Cloudflare streaming timed out. "
+                "No automatic retry was attempted after text generation began."
+            ) from None
+
+        except requests.RequestException:
+            raise InferenceUnavailable(
+                "Cloudflare streaming connection failed."
+            ) from None
+
+    raise InferenceUnavailable(
+        "Cloudflare streaming did not return a completion."
+    )
+
 def _build_user_message(question, repository_evidence):
     """Serialize the request and untrusted repository evidence as separate JSON fields."""
     return json.dumps(
@@ -138,7 +279,13 @@ def _smaller_payload(payload):
     return reduced
 
 
-def generate_answer(question, context, max_tokens=None, task_type=None):
+def generate_answer(
+    question,
+    context,
+    max_tokens=None,
+    task_type=None,
+    on_token=None,
+):
     if not settings.cloudflare_account_id or not settings.cloudflare_api_token:
         raise InferenceUnavailable("Cloudflare Workers AI is not configured.")
 
@@ -176,6 +323,40 @@ def generate_answer(question, context, max_tokens=None, task_type=None):
         "temperature": 0.2,
         "stream": False,
     }
+
+    if on_token is not None:
+        (
+            answer,
+            elapsed,
+            attempts,
+            finish_reason,
+            usage,
+        ) = _stream_completion(
+            url,
+            headers,
+            payload,
+            on_token,
+        )
+
+        logger.info(
+            "Cloudflare streaming generation: task=%s, finish_reason=%s, "
+            "completion_tokens=%s, configured_output_limit=%s, attempts=%s, "
+            "elapsed=%.2fs, evidence_chars=%s",
+            task_type,
+            finish_reason,
+            usage.get("completion_tokens"),
+            output_limit,
+            attempts,
+            elapsed,
+            len(safe_context),
+        )
+
+        if not answer:
+            raise InferenceUnavailable(
+                "Cloudflare returned an empty streaming answer."
+            )
+
+        return answer, elapsed
 
     response, elapsed, attempts = _post_with_one_adaptive_retry(
         url, headers, payload

@@ -75,46 +75,7 @@ class GitHubMCPAuthenticationRequired(RuntimeError):
 
 
 class GitHubPATAuthenticationFailed(PermissionError):
-    """Raised when GitHub explicitly rejects a request-scoped private-repo PAT."""
-
-
-def _is_pat_authentication_failure(error: BaseException) -> bool:
-    """Recognize explicit GitHub credential rejection, not generic access errors."""
-    if isinstance(error, BaseExceptionGroup):
-        return any(
-            _is_pat_authentication_failure(child)
-            for child in error.exceptions
-        )
-
-    message = " ".join(str(error).lower().split())
-    if "rate limit" in message or "rate_limit" in message:
-        return False
-
-    explicit_markers = (
-        "bad credentials",
-        "invalid token",
-        "token has expired",
-        "token expired",
-        "expired token",
-        "authentication failed",
-        "requires authentication",
-        "http 401",
-        "status code 401",
-        "status: 401",
-        "unauthorized",
-        "resource not accessible by integration",
-    )
-    return any(marker in message for marker in explicit_markers)
-
-
-def _raise_if_pat_authentication_failure(value: Any) -> None:
-    """Raise a typed error when GitHub explicitly reports invalid credentials."""
-    error = RuntimeError(str(value))
-    if _is_pat_authentication_failure(error):
-        raise GitHubPATAuthenticationFailed(
-            "GitHub rejected the supplied PAT. Verify that it is valid, "
-            "unexpired, and has repository read access."
-        ) from None
+    """Raised when GitHub explicitly rejects a supplied request-scoped PAT."""
 
 
 def _normalise_visibility(visibility: Optional[str]) -> str:
@@ -267,6 +228,53 @@ def _raise_if_auth_challenge(value: Any) -> None:
     message += f"\n\n[Open GitHub authorization]({auth_url})"
 
     raise GitHubMCPAuthenticationRequired(message, auth_url)
+
+def _is_pat_authentication_failure(error: BaseException) -> bool:
+    """Recognize explicit GitHub credential rejection, not generic access errors."""
+    if isinstance(error, BaseExceptionGroup):
+        return any(
+            _is_pat_authentication_failure(child)
+            for child in error.exceptions
+        )
+
+    message = " ".join(str(error).lower().split())
+    if "rate limit" in message or "rate_limit" in message:
+        return False
+
+    explicit_markers = (
+        "bad credentials",
+        "invalid token",
+        "token has expired",
+        "token expired",
+        "expired token",
+        "authentication failed",
+        "requires authentication",
+        "http 401",
+        "status code 401",
+        "status: 401",
+        "unauthorized",
+        "resource not accessible by integration",
+    )
+    return any(marker in message for marker in explicit_markers)
+
+
+def _raise_if_pat_authentication_failure(value: Any) -> None:
+    """Raise a typed error when GitHub explicitly reports invalid credentials."""
+    if isinstance(value, GitHubPATAuthenticationFailed):
+        raise value
+
+    if getattr(value, "code", None) == 401:
+        raise GitHubPATAuthenticationFailed(
+            "GitHub rejected the supplied PAT (HTTP 401). "
+            "Check whether it is invalid, revoked, or expired."
+        ) from None
+
+    error = value if isinstance(value, BaseException) else RuntimeError(str(value))
+    if _is_pat_authentication_failure(error):
+        raise GitHubPATAuthenticationFailed(
+            "GitHub rejected the supplied PAT. Verify that it is valid, "
+            "unexpired, and has repository read access."
+        ) from None
 
 
 
@@ -576,78 +584,320 @@ def close_public_mcp():
     _PUBLIC_MCP.close()
 
 
+
 async def _fetch_files_with_session(
-    session: Any, owner: str, repo: str, question: str, max_files: int,
+    session: Any,
+    owner: str,
+    repo: str,
+    question: str,
+    max_files: int,
     token: Optional[str] = None,
 ):
+    """Retrieve search matches plus source files discovered by directory traversal."""
+
+    max_files = max(1, int(max_files))
+
     tools = list((await session.list_tools()).tools)
     file_tool = _find_tool(tools, "get_file_contents")
     search_tool = _find_tool(tools, "search_code")
-    file_props = _tool_schema(file_tool).get("properties", {}) or {}
-    file_required = set(_tool_schema(file_tool).get("required", []) or [])
-    if not {"owner", "repo", "path"}.issubset(file_props) or not {"owner", "repo"}.issubset(file_required):
-        raise RuntimeError("get_file_contents has an unexpected input schema.")
+
+    file_schema = _tool_schema(file_tool)
+    file_props = file_schema.get("properties", {}) or {}
+    file_required = set(file_schema.get("required", []) or [])
+
+    if not {"owner", "repo", "path"}.issubset(file_props):
+        raise RuntimeError(
+            "get_file_contents has an unexpected input schema."
+        )
+
+    if not {"owner", "repo"}.issubset(file_required):
+        raise RuntimeError(
+            "get_file_contents has an unexpected required schema."
+        )
+
     search_schema = _tool_schema(search_tool)
     search_props = search_schema.get("properties", {}) or {}
     search_required = set(search_schema.get("required", []) or [])
-    if "query" not in search_props or "query" not in search_required:
-        raise RuntimeError("search_code has an unexpected input schema.")
 
-    paths = []
-    if question.strip():
+    if "query" not in search_props or "query" not in search_required:
+        raise RuntimeError(
+            "search_code has an unexpected input schema."
+        )
+
+    # Preserve the order of question-specific search results.
+    search_paths = []
+
+    if question and question.strip():
         query = _build_search_query(owner, repo, question)
         args = {"query": query}
+
         authorize_tool("search_code", args, owner, repo)
-        search_result = await session.call_tool("search_code", arguments=args)
+
+        search_result = await session.call_tool(
+            "search_code",
+            arguments=args,
+        )
+
         if getattr(search_result, "isError", False):
             search_error = _text(search_result)
             _raise_if_auth_challenge(search_error)
             _raise_if_pat_authentication_failure(search_error)
             raise RuntimeError("GitHub MCP code search failed.")
-        paths.extend(_extract_paths(_text(search_result)))
-    if not paths:
-        paths.extend(DEFAULT_CANDIDATE_PATHS)
-    paths = list(dict.fromkeys(paths))[:max_files]
+
+        search_paths.extend(_extract_paths(_text(search_result)))
+
+    # Discover files independently of code-search results.
+    # This prevents README/config-only search results from hiding source code.
+    discovered_paths = []
+    pending_directories = ["/"]
+    visited_directories = set()
+    listed_directories = 0
+
+    while (
+        pending_directories
+        and listed_directories < MAX_MANIFEST_DIRECTORIES
+    ):
+        directory = pending_directories.pop(0)
+        directory_key = directory.strip("/").lower()
+
+        if directory_key in visited_directories:
+            continue
+
+        visited_directories.add(directory_key)
+        listed_directories += 1
+
+        args = {
+            "owner": owner,
+            "repo": repo,
+            "path": directory,
+        }
+
+        authorize_tool("get_file_contents", args, owner, repo)
+
+        try:
+            result = await session.call_tool(
+                "get_file_contents",
+                arguments=args,
+            )
+        except Exception as exc:
+            _raise_if_auth_challenge(str(exc))
+            _raise_if_pat_authentication_failure(exc)
+            # A failed subdirectory listing should not discard valid search hits.
+            continue
+
+        if getattr(result, "isError", False):
+            search_error = _text(result)
+            _raise_if_auth_challenge(search_error)
+            _raise_if_pat_authentication_failure(search_error)
+            raise RuntimeError("GitHub MCP code search failed.")
+
+        entries = _directory_entries(_text(result))
+
+        if entries is None:
+            # Some MCP servers may not support directory listing.
+            # Search results remain usable in that situation.
+            continue
+
+        for entry in entries:
+            entry_type = entry.get("type")
+            raw_path = str(entry.get("path", "")).strip()
+
+            if not raw_path:
+                continue
+
+            path = raw_path.replace("\\", "/").strip("/")
+
+            if not path:
+                continue
+
+            # Some directory-listing implementations return paths relative
+            # to the requested directory. Normalize those paths.
+            current_directory = directory.strip("/")
+
+            if (
+                current_directory
+                and path != current_directory
+                and not path.startswith(current_directory + "/")
+            ):
+                path = f"{current_directory}/{path}"
+
+            parts = path.split("/")
+
+            if any(
+                part.lower() in IGNORED_PARTS
+                for part in parts
+            ):
+                continue
+
+            if entry_type == "dir":
+                pending_directories.append(path)
+                continue
+
+            if entry_type != "file":
+                continue
+
+            filename = parts[-1].lower()
+            suffix = (
+                "." + filename.rsplit(".", 1)[-1]
+                if "." in filename
+                else ""
+            )
+
+            supported = (
+                suffix in SUPPORTED_SUFFIXES
+                or is_supported_manifest(path)
+                or filename in {
+                    "dockerfile",
+                    "makefile",
+                    "procfile",
+                }
+            )
+
+            if supported:
+                discovered_paths.append(path)
+
+    # Search results get priority, followed by repository-discovered files.
+    # Defaults are only supplementary; they are not a substitute for traversal.
+    candidate_paths = list(
+        dict.fromkeys(
+            search_paths
+            + discovered_paths
+            + list(DEFAULT_CANDIDATE_PATHS)
+        )
+    )
+
+    filtered_paths = []
+
+    for path in candidate_paths:
+        normalized = str(path).replace("\\", "/").strip("/")
+
+        if not normalized:
+            continue
+
+        if any(
+            part.lower() in IGNORED_PARTS
+            for part in normalized.split("/")
+        ):
+            continue
+
+        filename = normalized.rsplit("/", 1)[-1].lower()
+        suffix = (
+            "." + filename.rsplit(".", 1)[-1]
+            if "." in filename
+            else ""
+        )
+
+        supported = (
+            suffix in SUPPORTED_SUFFIXES
+            or is_supported_manifest(normalized)
+            or filename in {
+                "dockerfile",
+                "makefile",
+                "procfile",
+            }
+        )
+
+        if supported and normalized not in filtered_paths:
+            filtered_paths.append(normalized)
+
+    selected_paths = filtered_paths[:max_files]
 
     async def fetch_one(path):
-        args = {"owner": owner, "repo": repo, "path": path}
+        args = {
+            "owner": owner,
+            "repo": repo,
+            "path": path,
+        }
+
         authorize_tool("get_file_contents", args, owner, repo)
-        result = await session.call_tool("get_file_contents", arguments=args)
-        if getattr(result, "isError", False):
-            file_error = _text(result)
-            _raise_if_auth_challenge(file_error)
-            _raise_if_pat_authentication_failure(file_error)
+
+        try:
+            result = await session.call_tool(
+                "get_file_contents",
+                arguments=args,
+            )
+        except Exception as exc:
+            _raise_if_auth_challenge(str(exc))
+            _raise_if_pat_authentication_failure(exc)
             return None
+
+        if getattr(result, "isError", False):
+            error_text = _text(result)
+            _raise_if_auth_challenge(error_text)
+            _raise_if_pat_authentication_failure(error_text)
+            return None
+
+        # A directory response or resource link is not file content.
+        if any(
+            getattr(block, "type", None) == "resource_link"
+            for block in getattr(result, "content", None) or []
+        ):
+            return None
+
         content = _clean_file_text(_text(result))
+
         if not content:
             return None
-        return {"path": path, "content": content}
 
-    fetched = await asyncio.gather(*(fetch_one(path) for path in paths), return_exceptions=True)
+        return {
+            "path": path,
+            "content": content,
+        }
+
+    fetched = await asyncio.gather(
+        *(fetch_one(path) for path in selected_paths),
+        return_exceptions=True,
+    )
+
+    files = []
+
     for item in fetched:
         if isinstance(
             item,
             (GitHubMCPAuthenticationRequired, GitHubPATAuthenticationFailed),
         ):
             raise item
-    files = [item for item in fetched if isinstance(item, dict)]
+
+        if isinstance(item, GitHubPATAuthenticationFailed):
+            raise item
+
+        if isinstance(item, BaseException):
+            _raise_if_auth_challenge(str(item))
+            _raise_if_pat_authentication_failure(item)
+            continue
+
+        if isinstance(item, dict):
+            files.append(item)
+
     if not files:
         raise RuntimeError(
             f"GitHub MCP returned no readable files from {owner}/{repo}. "
-            "The repository may be empty, inaccessible, or the MCP tools may not expose its files."
+            "The repository may be empty, inaccessible, or the MCP tools "
+            "may not expose its files."
         )
 
-    # File contents come from GitHub MCP. Commit metadata is obtained from the
-    # GitHub API using this request's PAT; the token is never stored or logged.
+    # Attach commit metadata without exceeding the GitHub API concurrency limit.
     semaphore = asyncio.Semaphore(6)
 
     async def enrich(item):
         async with semaphore:
-            return await asyncio.to_thread(
-                _attach_commit_metadata, owner, repo, item, token
-            )
+            try:
+                return await asyncio.to_thread(
+                    _attach_commit_metadata,
+                    owner,
+                    repo,
+                    item,
+                    token,
+                )
+            except Exception as exc:
+                _raise_if_pat_authentication_failure(exc)
+                raise
 
-    return await asyncio.gather(*(enrich(item) for item in files))
+    return await asyncio.gather(
+        *(enrich(item) for item in files)
+    )
+
+
 
 
 def _not_retrieved(unretrieved: Optional[list], path: str, reason: str) -> None:
@@ -722,7 +972,9 @@ async def _fetch_manifests_with_session(
         )
 
         if getattr(result, "isError", False):
-            _raise_if_auth_challenge(_text(result))
+            error_text = _text(result)
+            _raise_if_auth_challenge(error_text)
+            _raise_if_pat_authentication_failure(error_text)
             return None
 
         return result
@@ -1034,11 +1286,26 @@ def _github_json(url: str, token: Optional[str] = None) -> Any:
         with urlopen(request, timeout=settings.github_mcp_timeout_seconds) as response:
             return json.loads(response.read().decode("utf-8"))
     except HTTPError as exc:
+        if exc.code == 401 and token:
+            raise GitHubPATAuthenticationFailed(
+                "GitHub rejected the supplied PAT (HTTP 401). "
+                "Check whether it is invalid, revoked, or expired."
+            ) from None
+
         if exc.code == 404:
-            raise FileNotFoundError("GitHub repository/resource not found or is not accessible to this request.") from None
+            raise FileNotFoundError(
+                "GitHub repository/resource not found or is not accessible to this request."
+            ) from None
+
         if exc.code == 403:
-            raise RuntimeError("GitHub API access was denied or rate-limited. Retry after the limit resets.") from None
-        raise RuntimeError(f"GitHub API request failed with HTTP {exc.code}.") from None
+            raise RuntimeError(
+                "GitHub API access was denied or rate-limited. "
+                "Retry after the limit resets."
+            ) from None
+
+        raise RuntimeError(
+            f"GitHub API request failed with HTTP {exc.code}."
+        ) from None
     except (URLError, TimeoutError) as exc:
         raise RuntimeError(f"Could not connect to GitHub ({type(exc).__name__}).") from None
 
@@ -1055,6 +1322,10 @@ def _get_verified_pat_email(token: str) -> str:
         email_records = _github_json(
             "https://api.github.com/user/emails?per_page=100", token=token
         )
+
+    except GitHubPATAuthenticationFailed:
+        raise
+       
     except Exception:
         raise PermissionError(
             "GitHub did not allow FreshTrust to read the PAT owner's email addresses. "

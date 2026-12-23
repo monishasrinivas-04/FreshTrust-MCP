@@ -4,7 +4,7 @@ import logging
 import math
 import time
 from typing import TypedDict
-
+from contextvars import ContextVar
 from langgraph.graph import StateGraph, END
 
 from config.settings import settings
@@ -18,7 +18,71 @@ from llm.cloudflare_client import generate_answer
 from llm.prompts import classify_task
 
 log = logging.getLogger(__name__)
+_PROGRESS_CALLBACK = ContextVar(
+    "freshtrust_progress_callback",
+    default=None,
+)
+_TOKEN_CALLBACK = ContextVar("token_callback", default=None)
 
+_PROGRESS_STAGES = {
+    "validate": (
+        "Validating repository URL and access permissions",
+        "Repository validation completed",
+    ),
+    "retrieve": (
+        "Retrieving repository files through GitHub MCP",
+        "Repository file retrieval completed",
+    ),
+    "rank": (
+        "Ranking relevant source chunks and refining context",
+        "Evidence ranking and context preparation completed",
+    ),
+    "generate": (
+        "Generating an evidence-grounded answer",
+        "Answer generation completed",
+    ),
+    "format": (
+        "Preparing citations, freshness and evaluation metrics",
+        "Analysis pipeline completed",
+    ),
+}
+
+
+def _emit_progress(state, stage, completed=False):
+    """Report actual LangGraph stage progress to the Gradio callback."""
+
+    callback = _PROGRESS_CALLBACK.get()
+
+    if callback is None:
+        return
+
+    total = len(_PROGRESS_STAGES)
+    stage_index = list(_PROGRESS_STAGES).index(stage)
+
+    if completed:
+        current = stage_index + 1
+        description = _PROGRESS_STAGES[stage][1]
+    else:
+        current = stage_index
+        description = _PROGRESS_STAGES[stage][0]
+
+    if stage == "retrieve":
+        visibility = state.get("visibility", "Public")
+
+        if visibility == "Private":
+            description = (
+                "Retrieving private repository files through GitHub MCP"
+                if not completed
+                else "Private repository file retrieval completed"
+            )
+        else:
+            description = (
+                "Retrieving public repository files through GitHub MCP"
+                if not completed
+                else "Public repository file retrieval completed"
+            )
+
+    callback(current, total, description)
 
 class FreshTrustState(TypedDict, total=False):
     repo_url: str
@@ -64,6 +128,7 @@ def _get_similarity_score(item):
 
 
 def validate_node(state):
+    _emit_progress(state, "validate")
     owner, repo = parse_github_repo_url(state["repo_url"])
     visibility = state.get("visibility", "Public")
 
@@ -74,7 +139,7 @@ def validate_node(state):
         raise PermissionError(
             "A GitHub Personal Access Token is required for a private repository."
         )
-
+    _emit_progress(state, "validate", completed=True)
     return {
         "owner": owner,
         "repo": repo,
@@ -84,7 +149,7 @@ def validate_node(state):
 
 async def retrieve_node(state):
     start = time.perf_counter()
-
+    _emit_progress(state, "retrieve")
     visibility = state.get("visibility", "Public")
     token = get_request_secret() if visibility == "Private" else None
 
@@ -95,14 +160,14 @@ async def retrieve_node(state):
         client = GitHubRepositoryClient()
 
         files = await client.retrieve(
-    owner=state["owner"],
-    repo=state["repo"],
-    question=state["question"],
-    max_files=30,
-    visibility=visibility,
-    token=token,
-    public_cache=cache if visibility == "Public" else None,
-)
+            owner=state["owner"],
+            repo=state["repo"],
+            question=state["question"],
+            max_files=30,
+            visibility=visibility,
+            token=token,
+            public_cache=cache if visibility == "Public" else None,
+        )
 
         mode = (
             files[0].get("retrieval_source", "github_mcp")
@@ -110,7 +175,7 @@ async def retrieve_node(state):
             else "github_mcp"
         )
 
-        # Only public repository content may enter the shared persistent cache.
+                # Only public repository content may enter the shared persistent cache.
         if visibility == "Public":
             for item in files:
                 cache.put(
@@ -122,6 +187,7 @@ async def retrieve_node(state):
                     commit_timestamp=item.get("commit_timestamp"),
                 )
 
+       
     except Exception as exc:
         # Private requests must never fall back to shared persistent files.
         if visibility != "Public":
@@ -168,7 +234,7 @@ async def retrieve_node(state):
             "No readable repository files were retrieved. Check repository URL, "
             "visibility, and access permissions."
         )
-
+    _emit_progress(state, "retrieve", completed=True)
     return {
         "files": files,
         "latency": {
@@ -181,7 +247,7 @@ async def retrieve_node(state):
 
 def rank_node(state):
     start = time.perf_counter()
-
+    _emit_progress(state, "rank")
     visibility = state.get("visibility", "Public")
 
     # Keep the request-scoped token available for any future metadata lookup.
@@ -217,7 +283,7 @@ def rank_node(state):
         # This measurement includes ranking and context refinement.
         "retrieval_ranking_seconds": time.perf_counter() - start,
     }
-
+    _emit_progress(state, "rank", completed=True)
     return {
         "ranked": ranked,
         "context": context,
@@ -226,14 +292,16 @@ def rank_node(state):
 
 
 def generate_node(state):
+    _emit_progress(state, "generate")
     task_type = state.get("task_type") or classify_task(state["question"])
 
     answer, elapsed = generate_answer(
         state["question"],
         state["context"],
         task_type=task_type,
+        on_token=_TOKEN_CALLBACK.get(),
     )
-
+    _emit_progress(state, "generate", completed=True)
     return {
         "answer": answer,
         "task_type": task_type,
@@ -246,6 +314,7 @@ def generate_node(state):
 
 
 def format_node(state):
+    _emit_progress(state, "format")
     ranked = state["ranked"]
 
     provenance = [
@@ -272,7 +341,7 @@ def format_node(state):
         ]
         for item in ranked
     ]
-
+    _emit_progress(state, "format", completed=True)
     return {
         "provenance": provenance,
         "freshness": freshness,
@@ -307,6 +376,8 @@ def run_query(
     visibility="Public",
     github_token="",
     top_k=5,
+    progress_callback=None,
+    token_callback=None,
 ):
     pipeline_start = time.perf_counter()
 
@@ -318,15 +389,26 @@ def run_query(
         "latency": {},
     }
 
-    with encrypted_request_secret(
-        github_token if visibility == "Private" else ""
-    ):
-        result = asyncio.run(_GRAPH.ainvoke(state))
+    progress_token = _PROGRESS_CALLBACK.set(progress_callback)
+    token_context_token = _TOKEN_CALLBACK.set(token_callback)
 
-    result["latency"]["total_seconds"] = time.perf_counter() - pipeline_start
+    try:
+        with encrypted_request_secret(
+            github_token if visibility == "Private" else ""
+        ):
+            result = asyncio.run(_GRAPH.ainvoke(state))
+
+    finally:
+        _TOKEN_CALLBACK.reset(token_context_token)
+        _PROGRESS_CALLBACK.reset(progress_token)
+
+    result["latency"]["total_seconds"] = (
+        time.perf_counter() - pipeline_start
+    )
 
     result["latency"]["latency_accounting"] = (
-        "total_seconds is end-to-end wall time; substage metrics may overlap."
+        "total_seconds is end-to-end wall time; "
+        "substage metrics may overlap."
     )
 
     return result

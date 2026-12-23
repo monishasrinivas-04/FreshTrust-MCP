@@ -2,7 +2,7 @@
 """FreshTrust-MCP application. Public repositories are anonymous; private repositories use a request-scoped PAT."""
 
 from __future__ import annotations
-
+import queue
 import hashlib
 import html
 import hmac
@@ -44,6 +44,73 @@ from security.email_approval import (
     decide_approval, consume_approved_request, mark_email_failed,
 )
 
+# --------------------------------------------------
+# Duplicate repository-analysis submission guard
+# --------------------------------------------------
+
+_ANALYSIS_SUBMISSION_LOCK = threading.Lock()
+_ANALYSIS_SUBMISSIONS = {}
+_ANALYSIS_DUPLICATE_WINDOW_SECONDS = 3.0
+
+
+def _claim_analysis_submission(session_hash, fingerprint):
+    """Claim a submission for one Gradio session and request fingerprint."""
+
+    now = time.monotonic()
+    key = (str(session_hash), fingerprint)
+
+    with _ANALYSIS_SUBMISSION_LOCK:
+        expired = [
+            existing_key
+            for existing_key, entry in _ANALYSIS_SUBMISSIONS.items()
+            if (
+                not entry["active"]
+                and now - entry["started_at"]
+                >= _ANALYSIS_DUPLICATE_WINDOW_SECONDS
+            )
+        ]
+
+        for existing_key in expired:
+            _ANALYSIS_SUBMISSIONS.pop(existing_key, None)
+
+        existing = _ANALYSIS_SUBMISSIONS.get(key)
+
+        if existing is not None:
+            if (
+                existing["active"]
+                or now - existing["started_at"]
+                < _ANALYSIS_DUPLICATE_WINDOW_SECONDS
+            ):
+                return False, key
+
+        _ANALYSIS_SUBMISSIONS[key] = {
+            "started_at": now,
+            "active": True,
+        }
+
+        return True, key
+
+
+def _release_analysis_submission(key):
+    """Mark a claimed submission as completed."""
+
+    with _ANALYSIS_SUBMISSION_LOCK:
+        entry = _ANALYSIS_SUBMISSIONS.get(key)
+
+        if entry is not None:
+            entry["active"] = False
+
+
+def _duplicate_submission_response():
+    """Keep all existing UI outputs unchanged except the status message."""
+
+    response = [gr.update() for _ in range(18)]
+    response[8] = (
+        "Duplicate submission ignored. This repository question is already "
+        "running or was submitted moments ago. No execution trial was recorded."
+    )
+
+    return tuple(response)
 
 # --------------------------------------------------
 # 1. CONFIGURATION
@@ -53,14 +120,6 @@ PROJECT_ROOT = Path(__file__).resolve().parent
 load_dotenv(PROJECT_ROOT / ".env", override=False)
 
 DEFAULT_TOP_K = 5
-
-# Suppress accidental repeated submissions for the same request. This is an
-# in-process guard; it does not replace the one-time private email approval.
-_ACTIVE_ANALYSIS_REQUESTS = set()
-_RECENT_ANALYSIS_REQUESTS = {}
-_ACTIVE_ANALYSIS_LOCK = threading.Lock()
-_DUPLICATE_SUBMISSION_COOLDOWN_SECONDS = 3.0
-_ANALYSIS_OUTPUT_COUNT = 18
 
 logging.basicConfig(
     level=logging.INFO,
@@ -139,6 +198,8 @@ def discover_private_repositories(github_token):
             gr.update(choices=choices, value=None),
             f"Found **{len(choices)}** accessible private repositories. Select one below.",
         )
+    except GitHubPATAuthenticationFailed:
+        raise
     except Exception as exc:
          logger.exception("Private repository discovery failed")
 
@@ -633,97 +694,7 @@ def _history_rows():
 # 6. REPOSITORY ANALYSIS
 # --------------------------------------------------
 
-def _prevent_duplicate_analysis(function):
-    """Ignore concurrent or immediately repeated submissions of one request."""
-    def wrapped(
-        public_repo_url,
-        visibility,
-        github_token,
-        private_repository,
-        question,
-        expected_relevant_files,
-        private_approval,
-    ):
-        visibility_value = str(visibility or "Public")
-        repository_value = (
-            str(private_repository or "").strip()
-            if visibility_value == "Private"
-            else str(public_repo_url or "").strip()
-        )
-        token_fingerprint = (
-            hashlib.sha256(
-                str(github_token or "").strip().encode("utf-8")
-            ).hexdigest()
-            if visibility_value == "Private"
-            else ""
-        )
-        approval_id = (
-            str(private_approval.get("request_id", ""))
-            if isinstance(private_approval, dict)
-            else ""
-        )
-        fingerprint_source = "\\0".join((
-            visibility_value,
-            repository_value,
-            str(question or "").strip(),
-            str(expected_relevant_files or "").strip(),
-            token_fingerprint,
-            approval_id,
-        ))
-        request_fingerprint = hashlib.sha256(
-            fingerprint_source.encode("utf-8")
-        ).hexdigest()
-        now = time.monotonic()
-
-        with _ACTIVE_ANALYSIS_LOCK:
-            previous_time = _RECENT_ANALYSIS_REQUESTS.get(
-                request_fingerprint
-            )
-            is_active = request_fingerprint in _ACTIVE_ANALYSIS_REQUESTS
-            is_recent = (
-                previous_time is not None
-                and now - previous_time
-                < _DUPLICATE_SUBMISSION_COOLDOWN_SECONDS
-            )
-
-            if is_active or is_recent:
-                logger.info(
-                    "Ignored duplicate in-flight/recent repository analysis submission."
-                )
-                return tuple(
-                    gr.skip() for _ in range(_ANALYSIS_OUTPUT_COUNT)
-                )
-
-            _ACTIVE_ANALYSIS_REQUESTS.add(request_fingerprint)
-
-        try:
-            return function(
-                public_repo_url,
-                visibility,
-                github_token,
-                private_repository,
-                question,
-                expected_relevant_files,
-                private_approval,
-            )
-        finally:
-            with _ACTIVE_ANALYSIS_LOCK:
-                _ACTIVE_ANALYSIS_REQUESTS.discard(request_fingerprint)
-                _RECENT_ANALYSIS_REQUESTS[request_fingerprint] = time.monotonic()
-
-                # Bound this lightweight in-memory duplicate guard.
-                cutoff = time.monotonic() - 60.0
-                for key, timestamp in list(_RECENT_ANALYSIS_REQUESTS.items()):
-                    if timestamp < cutoff:
-                        _RECENT_ANALYSIS_REQUESTS.pop(key, None)
-
-    wrapped.__name__ = function.__name__
-    wrapped.__doc__ = function.__doc__
-    return wrapped
-
-
-@_prevent_duplicate_analysis
-def ask(
+def _ask_impl(
     public_repo_url,
     visibility,
     github_token,
@@ -731,6 +702,8 @@ def ask(
     question,
     expected_relevant_files,
     private_approval,
+    progress=None,
+    progress_callback=None,
 ):
     run_started = time.perf_counter()
 
@@ -805,13 +778,29 @@ def ask(
             else ""
         )
 
+        def report_progress(completed, total, description):
+            if progress_callback is not None:
+                progress_callback(
+                    completed,
+                    total,
+                    description,
+                )
+            elif progress is not None:
+                progress(
+                    (completed, total),
+                    desc=description,
+                    unit="stages",
+                )
+
         result = run_query(
             repo_url=repo_key,
             question=question.strip(),
             visibility=visibility,
             github_token=token_to_use,
             top_k=DEFAULT_TOP_K,
+            progress_callback=report_progress,
         )
+        
 
         answer_text = result.get("answer", "")
 
@@ -823,6 +812,12 @@ def ask(
         provenance = result.get("provenance", [])
         freshness = result.get("freshness", [])
         latency_data = result.get("latency", {})
+
+        if not provenance:
+            raise RuntimeError(
+                "The repository was retrieved, but no ranked evidence was available. "
+                "The analysis cannot be counted as a successful retrieval."
+            )
 
         elapsed = time.perf_counter() - run_started
         latency_data["ui_end_to_end_seconds"] = elapsed
@@ -929,6 +924,30 @@ def ask(
             "",
         )
 
+    except GitHubPATAuthenticationFailed as exc:
+        # Invalid/expired PAT is an authentication issue, not an analysis trial.
+        safe_error = redact(str(exc))[:350]
+
+        logger.warning(
+            "Private repository analysis skipped due to PAT authentication failure."
+        )
+
+        error_message = (
+            "### Authentication failed\n\n"
+            f"{safe_error}\n\n"
+            "This attempt is excluded from execution statistics. "
+            "Verify your PAT and request approval again."
+        )
+
+        return (
+            error_message,
+            [], [], [], [], "", "", _history_rows(),
+            "Authentication not counted", None,
+            gr.update(visible=False),
+            go.Figure(), [], gr.update(choices=[], value=None),
+            go.Figure(), go.Figure(), go.Figure(), "",
+        )
+
     except Exception as exc:
         elapsed = time.perf_counter() - run_started
 
@@ -976,7 +995,80 @@ def ask(
             go.Figure(), [], gr.update(choices=[], value=None), go.Figure(), go.Figure(), go.Figure(), "",
         )
 
+def ask(
+    public_repo_url,
+    visibility,
+    github_token,
+    private_repository,
+    question,
+    expected_relevant_files,
+    private_approval,
+    request: gr.Request = None,
+    progress=gr.Progress(),
+):
+    """
+    Prevent accidental duplicate submissions within one Gradio session.
 
+    The existing analysis implementation remains in _ask_impl().
+    """
+
+    session_hash = getattr(request, "session_hash", None)
+
+    if not session_hash:
+        return _ask_impl(
+            public_repo_url,
+            visibility,
+            github_token,
+            private_repository,
+            question,
+            expected_relevant_files,
+            private_approval,
+            progress=progress,
+        )
+
+    repository_key = (
+        (private_repository or "").strip()
+        if visibility == "Private"
+        else (public_repo_url or "").strip()
+    )
+
+    fingerprint_input = "\0".join(
+        [
+            str(visibility or ""),
+            repository_key,
+            str(question or "").strip(),
+            str(expected_relevant_files or "").strip(),
+        ]
+    )
+
+    fingerprint = hashlib.sha256(
+        fingerprint_input.encode("utf-8")
+    ).hexdigest()
+
+    claimed, submission_key = _claim_analysis_submission(
+        session_hash,
+        fingerprint,
+    )
+
+    if not claimed:
+        logger.info(
+            "Duplicate repository analysis submission suppressed."
+        )
+        return _duplicate_submission_response()
+
+    try:
+        return _ask_impl(
+            public_repo_url,
+            visibility,
+            github_token,
+            private_repository,
+            question,
+            expected_relevant_files,
+            private_approval,
+            progress=progress,
+        )
+    finally:
+        _release_analysis_submission(submission_key)
 # --------------------------------------------------
 # 6A. OSV DEPENDENCY VULNERABILITY SCAN
 # --------------------------------------------------
