@@ -574,8 +574,40 @@ def parse_dependency_manifests(
 
         unique.setdefault(key, package)
 
+    resolved_names = {
+        package["normalized_name"]
+        for package in unique.values()
+        if package.get("normalized_name")
+    }
+
+    # A declaration without an exact pin is not an additional unresolved
+    # dependency when a retrieved lockfile (or another supported manifest)
+    # supplies an exact registry version for the same normalized name. Keep
+    # non-registry and malformed lockfile entries skipped: a matching name
+    # alone must not make those sources look successfully resolved.
+    unresolved = []
+
+    for entry in skipped:
+        dependency = str(entry.get("dependency", "")).strip()
+        normalized = _normalise_name(dependency) if dependency else ""
+        reason = str(entry.get("reason", "")).lower()
+        is_unpinned_declaration = any(
+            marker in reason
+            for marker in (
+                "not pinned",
+                "not one exact",
+                "no exact == version pin",
+                "constraint is not one exact",
+            )
+        )
+
+        if is_unpinned_declaration and normalized in resolved_names:
+            continue
+
+        unresolved.append(entry)
+
     return {
         "manifests": list(dict.fromkeys(manifests)),
         "packages": list(unique.values()),
-        "skipped": skipped,
+        "skipped": unresolved,
     }

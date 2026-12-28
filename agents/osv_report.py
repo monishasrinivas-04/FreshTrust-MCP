@@ -37,6 +37,102 @@ def _osv_fixed_versions(advisory: dict) -> list[str]:
     return sorted(fixed)
 
 
+def _advisory_identity(advisory: dict) -> set[str]:
+    """Return OSV identifiers that can establish advisory aliases."""
+    identifiers = set()
+    if not isinstance(advisory, dict):
+        return identifiers
+
+    advisory_id = advisory.get("id")
+    if isinstance(advisory_id, str) and advisory_id.strip():
+        identifiers.add(advisory_id.strip().upper())
+
+    aliases = advisory.get("aliases", [])
+    if isinstance(aliases, list):
+        identifiers.update(
+            value.strip().upper()
+            for value in aliases
+            if isinstance(value, str) and value.strip()
+        )
+
+    return identifiers
+
+
+def _group_findings(findings: list[dict]) -> list[dict]:
+    """Merge records for the same package/version when OSV IDs alias."""
+    groups: dict[tuple[str, str, str], list[dict]] = {}
+
+    for item in findings:
+        ecosystem = item.get("ecosystem")
+        package = item.get("package")
+        version = item.get("version")
+        if not all((ecosystem, package, version)):
+            continue
+        key = (str(ecosystem), str(package).lower(), str(version))
+        groups.setdefault(key, []).append(item)
+
+    merged = []
+    for package_key, records in groups.items():
+        parent: dict[str, str] = {}
+
+        def find(value: str) -> str:
+            parent.setdefault(value, value)
+            if parent[value] != value:
+                parent[value] = find(parent[value])
+            return parent[value]
+
+        def union(left: str, right: str) -> None:
+            root_left, root_right = find(left), find(right)
+            if root_left != root_right:
+                parent[root_right] = root_left
+
+        record_ids = []
+        for record in records:
+            advisory = record.get("advisory", {})
+            if not isinstance(advisory, dict):
+                advisory = {}
+            ids = _advisory_identity(advisory)
+            if not ids:
+                ids = {"UNKNOWN:" + str(id(record))}
+            ids = sorted(ids)
+            for identifier in ids:
+                find(identifier)
+            for identifier in ids[1:]:
+                union(ids[0], identifier)
+            record_ids.append((record, ids))
+
+        components: dict[str, list[dict]] = {}
+        for record, ids in record_ids:
+            components.setdefault(find(ids[0]), []).append(record)
+
+        for component in components.values():
+            advisories = [
+                record.get("advisory", {})
+                if isinstance(record.get("advisory"), dict) else {}
+                for record in component
+            ]
+            identifiers = sorted({
+                str(identifier).strip()
+                for advisory in advisories
+                for identifier in [advisory.get("id"), *(advisory.get("aliases", []) if isinstance(advisory.get("aliases", []), list) else [])]
+                if isinstance(identifier, str) and identifier.strip()
+            })
+            primary = next(
+                (advisory for advisory in advisories
+                 if not advisory.get("details_unavailable")),
+                advisories[0],
+            )
+            merged.append({
+                "ecosystem": package_key[0],
+                "package": component[0].get("package"),
+                "version": package_key[2],
+                "advisory": primary,
+                "identifiers": identifiers or ["Unknown ID"],
+            })
+
+    return merged
+
+
 def format_osv_report(result: dict) -> str:
     """Render OSV findings and distinguish full from partial assessment."""
 
@@ -100,31 +196,12 @@ def format_osv_report(result: dict) -> str:
         else 0.0
     )
 
-    vulnerable_packages = set()
-    distinct_records = set()
-
-    for item in valid_findings:
-        ecosystem = item.get("ecosystem")
-        package = item.get("package")
-        version = item.get("version")
-
-        if not all((ecosystem, package, version)):
-            continue
-
-        package_key = (
-            str(ecosystem),
-            str(package),
-            str(version),
-        )
-        vulnerable_packages.add(package_key)
-
-        advisory = item.get("advisory", {})
-        if not isinstance(advisory, dict):
-            advisory = {}
-
-        distinct_records.add(
-            (*package_key, advisory.get("id") or "Unknown ID")
-        )
+    grouped_findings = _group_findings(valid_findings)
+    vulnerable_packages = {
+        (item["ecosystem"], str(item["package"]).lower(), item["version"])
+        for item in grouped_findings
+    }
+    distinct_records = grouped_findings
 
     no_match = max(
         0,
@@ -175,61 +252,43 @@ def format_osv_report(result: dict) -> str:
         if len(unretrieved) > 20:
             lines.append(f"- {len(unretrieved) - 20} more not listed.")
 
-    # Display vulnerability findings without duplicate advisory records.
-    if valid_findings:
+    # Display one entry per package/version/advisory identity. GHSA, PYSEC,
+    # and CVE IDs that OSV explicitly lists as aliases remain visible.
+    if grouped_findings:
         lines.extend(["", "### Vulnerabilities"])
-        seen = set()
 
-        for item in valid_findings:
-            ecosystem = item.get("ecosystem")
-            package = item.get("package")
-            version = item.get("version")
-
-            if not all((ecosystem, package, version)):
-                continue
-
-            advisory = item.get("advisory", {})
-            if not isinstance(advisory, dict):
-                advisory = {}
-
-            vulnerability_id = advisory.get("id") or "Unknown ID"
-
-            key = (
-                ecosystem,
-                package,
-                version,
-                vulnerability_id,
-            )
-
-            if key in seen:
-                continue
-
-            seen.add(key)
+        for item in grouped_findings:
+            ecosystem = item["ecosystem"]
+            package = item["package"]
+            version = item["version"]
+            advisory = item["advisory"]
+            identifiers = item["identifiers"]
+            primary_id = identifiers[0]
 
             summary = (
                 advisory.get("summary")
                 or "No summary supplied by OSV."
             )
             summary = str(summary).replace("\n", " ")
+            id_text = ", ".join(f"`{value}`" for value in identifiers)
 
             lines.extend([
-                f"#### {vulnerability_id} — `{package}=={version}`",
+                f"#### {primary_id} — `{package}=={version}`",
+                f"- **Advisory identifier(s):** {id_text}",
                 f"- **Ecosystem:** {ecosystem}",
                 f"- **Summary:** {summary[:500]}",
             ])
 
             fixed = _osv_fixed_versions(advisory)
-
             if fixed:
                 fixed_text = ", ".join(
-                    f"`{version}`" for version in fixed
+                    f"`{fixed_version}`" for fixed_version in fixed
                 )
                 lines.append(
                     f"- **Fixed version(s) reported:** {fixed_text}"
                 )
 
             references = advisory.get("references", [])
-
             if not isinstance(references, list):
                 references = []
 
@@ -238,7 +297,6 @@ def format_osv_report(result: dict) -> str:
                 for ref in references
                 if isinstance(ref, dict) and ref.get("url")
             ]
-
             if reference_urls:
                 lines.append(
                     f"- **References:** [OSV advisory]({reference_urls[0]})"
@@ -333,7 +391,20 @@ def format_osv_report(result: dict) -> str:
 
     lines.extend([
         "",
-        "### What this scan means",
+        "### How to read these results",
+        "- **Dependency entries identified** counts unique exact package/version "
+        "records plus unresolved entries that could not be matched to a resolved version. "
+        "Unpinned declarations are reconciled against retrieved exact-version records "
+        "with the same normalized package name.",
+        "- **Exact package versions checked** counts package/version records submitted "
+        "successfully to OSV. OSV findings are advisory records, not a count of affected packages.",
+        "- **Assessment coverage** is checked package versions divided by identified "
+        "dependency entries. Skipped and unretrieved dependencies are not treated as clean.",
+        "- **Packages with OSV findings** counts distinct affected package/version pairs. "
+        "**Distinct package/advisory records** merges records only when OSV explicitly "
+        "links their IDs through its alias fields; all identifiers are retained below.",
+        "- **Partial** means some identified dependencies were not checked or some "
+        "supported manifests could not be retrieved. It does not mean a vulnerability was found.",
         interpretation,
         "This assessment covers the supported manifests retrieved by "
         "the repository scan; it does not guarantee that every "
