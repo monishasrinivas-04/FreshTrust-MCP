@@ -840,9 +840,13 @@ def _ask_impl(
         )
 
         latency_rows = [
-            [key.replace("_", " ").title(), round(value, 4)]
+            [key.replace("_", " ").title(), round(float(value), 4)]
             for key, value in latency_data.items()
-            if isinstance(value, (int, float)) and not _is_missing(value)
+            if key.endswith("_seconds")
+            and isinstance(value, (int, float))
+            and not isinstance(value, bool)
+            and math.isfinite(float(value))
+            and float(value) >= 0
         ]
 
         # Convert commit timestamps to age in hours for display.

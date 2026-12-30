@@ -629,10 +629,15 @@ def calculate_run_metrics(
     # LATENCY METRICS
     # --------------------------------------------------
 
+    # The orchestrator also carries retrieval diagnostics in this
+    # dictionary. Only fields explicitly measured in seconds belong
+    # in the latency category.
     latency_metrics = {
         key: round(float(value), 4)
         for key, value in latency.items()
-        if _finite_number(value)
+        if key.endswith("_seconds")
+        and _finite_number(value)
+        and float(value) >= 0
     }
 
     return {
