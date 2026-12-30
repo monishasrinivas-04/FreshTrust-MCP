@@ -1,3 +1,4 @@
+
 """PostgreSQL-backed evaluation metrics and privacy-conscious telemetry."""
 
 from __future__ import annotations
@@ -49,20 +50,21 @@ def _database_url() -> str:
 
         return url
 
-    # Local development fallback.
     root = Path(__file__).resolve().parents[1]
     local_db = root / "data" / "evaluation.sqlite3"
     local_db.parent.mkdir(parents=True, exist_ok=True)
     return f"sqlite:///{local_db.as_posix()}"
 
 
+_DATABASE_URL = _database_url()
+
 engine = create_engine(
-    _database_url(),
+    _DATABASE_URL,
     pool_pre_ping=True,
     pool_recycle=300,
     connect_args=(
         {"check_same_thread": False}
-        if _database_url().startswith("sqlite:")
+        if _DATABASE_URL.startswith("sqlite:")
         else {}
     ),
 )
@@ -123,26 +125,52 @@ def _finite_number(value: Any) -> bool:
 
 def _normal_path(value: Any) -> str:
     path = str(value or "").replace("\\", "/").strip()
+
     while path.startswith("./"):
         path = path[2:]
+
     return path.strip("/").lower()
 
 
-def _parse_expected_paths(value):
-    if isinstance(value, str):
-        items = re.split(r"[,;\n]", value)
-    else:
-        items = value or []
+def _parse_expected_paths(paths):
+    """Normalize expected relevant repository file paths."""
+    if not paths:
+        return set()
+
+    if isinstance(paths, str):
+        paths = re.split(r"[,\r\n]+", paths)
 
     return {
-        _normal_path(item)
-        for item in items
-        if _normal_path(item)
+        _normal_path(path)
+        for path in paths
+        if _normal_path(path)
     }
 
 
+def _parse_timestamp(value):
+    """Parse a timestamp into a timezone-aware UTC datetime."""
+    if isinstance(value, datetime):
+        parsed = value
+    elif isinstance(value, str) and value.strip():
+        try:
+            parsed = datetime.fromisoformat(
+                value.strip().replace("Z", "+00:00")
+            )
+        except ValueError:
+            return None
+    else:
+        return None
+
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=timezone.utc)
+
+    return parsed.astimezone(timezone.utc)
+
+
 def _unique_freshness_rows(rows):
+    """Keep the newest valid freshness record for each repository file."""
     selected = {}
+    selected_timestamps = {}
 
     for row in rows or []:
         if not row:
@@ -152,35 +180,47 @@ def _unique_freshness_rows(rows):
         if not path:
             continue
 
-        current = selected.get(path)
+        timestamp = row[1] if len(row) > 1 else None
+        score = row[2] if len(row) > 2 else None
+        parsed_timestamp = _parse_timestamp(timestamp)
 
         has_metadata = (
-            len(row) > 2
-            and _finite_number(row[2])
-            and len(row) > 1
-            and bool(row[1])
+            parsed_timestamp is not None
+            and _finite_number(score)
         )
+
+        current = selected.get(path)
+        current_timestamp = selected_timestamps.get(path)
+
+        if current is None:
+            selected[path] = row
+            selected_timestamps[path] = parsed_timestamp
+            continue
 
         current_has_metadata = (
-            current is not None
+            current_timestamp is not None
             and len(current) > 2
             and _finite_number(current[2])
-            and len(current) > 1
-            and bool(current[1])
         )
 
-        if current is None or (
-            has_metadata and not current_has_metadata
+        if has_metadata and (
+            not current_has_metadata
+            or parsed_timestamp > current_timestamp
         ):
             selected[path] = row
+            selected_timestamps[path] = parsed_timestamp
 
     return list(selected.values())
+
+
+def _diagnostic_number(latency, key):
+    value = (latency or {}).get(key)
+    return round(float(value), 4) if _finite_number(value) else None
 
 
 # --------------------------------------------------
 # RUN METRICS
 # --------------------------------------------------
-
 
 def calculate_run_metrics(
     *,
@@ -191,12 +231,15 @@ def calculate_run_metrics(
     expected_relevant_paths=None,
     k: int = 5,
 ) -> dict[str, Any]:
+    """Calculate labelled and unlabelled metrics for one retrieval run."""
 
     k = max(1, int(k))
+    latency = latency or {}
 
     provenance_rows = [
         row for row in (provenance or []) if row
     ]
+
     retrieved_chunk_paths = [
         _normal_path(row[0])
         for row in provenance_rows
@@ -209,17 +252,56 @@ def calculate_run_metrics(
 
     top_files = unique_retrieved_paths[:k]
 
-    relevance_values = [
-        float(row[2])
-        for row in provenance_rows
-        if len(row) > 2 and _finite_number(row[2])
-    ]
+    # --------------------------------------------------
+    # SEMANTIC SIMILARITY
+    # --------------------------------------------------
 
-    expected = _parse_expected_paths(
-        expected_relevant_paths
-    )
+    embedding_mode = latency.get("embedding_mode")
 
+    semantic_similarity_available = embedding_mode in {
+        "cloudflare_workers_ai_cache_enabled",
+        "cloudflare_workers_ai_uncached",
+    }
+
+    relevance_values = []
+    best_similarity_by_file = {}
+
+    if semantic_similarity_available:
+        for row in provenance_rows:
+            if len(row) <= 2 or not _finite_number(row[2]):
+                continue
+
+            path = _normal_path(row[0])
+            if not path:
+                continue
+
+            similarity = float(row[2])
+            relevance_values.append(similarity)
+
+            best_similarity_by_file[path] = max(
+                similarity,
+                best_similarity_by_file.get(path, float("-inf")),
+            )
+
+    top1_similarity = None
+
+    if (
+        semantic_similarity_available
+        and provenance_rows
+        and len(provenance_rows[0]) > 2
+        and _finite_number(provenance_rows[0][2])
+    ):
+        top1_similarity = round(
+            float(provenance_rows[0][2]), 4
+        )
+
+    # --------------------------------------------------
+    # LABELLED RETRIEVAL METRICS
+    # --------------------------------------------------
+
+    expected = _parse_expected_paths(expected_relevant_paths)
     labelled = bool(expected)
+
     retrieved_relevant = [
         path for path in top_files if path in expected
     ]
@@ -230,15 +312,33 @@ def calculate_run_metrics(
     retrieval = {
         "retrieved_chunks": len(retrieved_chunk_paths),
         "retrieved_unique_files": len(unique_retrieved_paths),
+
         "mean_similarity_proxy": (
             round(
                 sum(relevance_values) / len(relevance_values), 4
             ) if relevance_values else None
         ),
-        "top1_similarity_proxy": (
-            round(relevance_values[0], 4)
-            if relevance_values else None
+
+        "mean_file_similarity_proxy": (
+            round(
+                sum(best_similarity_by_file.values())
+                / len(best_similarity_by_file),
+                4,
+            ) if best_similarity_by_file else None
         ),
+
+        "similarity_score_unit": "retrieved_chunks",
+        "file_similarity_aggregation": (
+            "maximum_chunk_similarity_per_file"
+        ),
+        "top1_similarity_proxy": top1_similarity,
+
+        "similarity_metric_status": (
+            "available"
+            if semantic_similarity_available
+            else "unavailable_embedding_fallback_or_unknown_mode"
+        ),
+
         "labelled_evaluation": labelled,
         "evaluation_unit": "unique_repository_files",
         "evaluation_cutoff": k,
@@ -248,8 +348,6 @@ def calculate_run_metrics(
     }
 
     if labelled:
-        # Precision@K uses K as the denominator, even when fewer than
-        # K unique files were retrieved.
         retrieval[precision_key] = round(
             len(retrieved_relevant) / k, 4
         )
@@ -269,7 +367,8 @@ def calculate_run_metrics(
 
         retrieval["mrr"] = (
             round(1.0 / first_relevant_rank, 4)
-            if first_relevant_rank is not None else 0.0
+            if first_relevant_rank is not None
+            else 0.0
         )
 
         retrieval["relevant_expected_files"] = len(expected)
@@ -277,10 +376,64 @@ def calculate_run_metrics(
             set(retrieved_relevant)
         )
 
-    # Freshness metrics
-    unique_freshness = _unique_freshness_rows(
-        freshness or []
-    )
+    # --------------------------------------------------
+    # UNLABELLED RETRIEVAL DIAGNOSTICS
+    # --------------------------------------------------
+
+    # These values describe retrieval behaviour, not relevance accuracy.
+    retrieval.update({
+        "candidate_unique_file_count": (
+            _diagnostic_number(
+                latency, "candidate_unique_file_count"
+            )
+        ),
+        "candidate_unique_directory_count": (
+            _diagnostic_number(
+                latency, "candidate_unique_directory_count"
+            )
+        ),
+        "unique_document_ratio_pct": (
+            _diagnostic_number(
+                latency, "unique_document_ratio_pct"
+            )
+        ),
+        "retrieval_redundancy_pct": (
+            _diagnostic_number(
+                latency, "retrieval_redundancy_pct"
+            )
+        ),
+        "bm25_query_term_coverage_pct": (
+            _diagnostic_number(
+                latency, "bm25_query_term_coverage_pct"
+            )
+        ),
+        "bm25_zero_hit": (
+            latency.get("bm25_zero_hit")
+            if isinstance(latency.get("bm25_zero_hit"), bool)
+            else None
+        ),
+        "bm25_top_k_unique_files": (
+            _diagnostic_number(
+                latency, "bm25_candidate_unique_files"
+            )
+        ),
+        "hybrid_added_vs_semantic_files": (
+            _diagnostic_number(
+                latency, "hybrid_added_vs_semantic_files"
+            )
+        ),
+        "hybrid_added_vs_semantic_pct": (
+            _diagnostic_number(
+                latency, "hybrid_added_vs_semantic_pct"
+            )
+        ),
+    })
+
+    # --------------------------------------------------
+    # FRESHNESS METRICS
+    # --------------------------------------------------
+
+    unique_freshness = _unique_freshness_rows(freshness or [])
 
     known_scores = []
     known_timestamp_count = 0
@@ -298,6 +451,7 @@ def calculate_run_metrics(
     for row in unique_freshness:
         timestamp = row[1] if len(row) > 1 else None
         score = row[2] if len(row) > 2 else None
+
         status = str(
             row[3] if len(row) > 3 else "unknown"
         ).lower()
@@ -307,7 +461,10 @@ def calculate_run_metrics(
 
         status_counts[status] += 1
 
-        if timestamp and _finite_number(score):
+        if (
+            _parse_timestamp(timestamp) is not None
+            and _finite_number(score)
+        ):
             known_timestamp_count += 1
             known_scores.append(float(score))
 
@@ -315,6 +472,19 @@ def calculate_run_metrics(
                 recent_count += 1
 
     freshness_total = len(unique_freshness)
+    classified_count = sum(
+        status_counts[name]
+        for name in (
+            "recent",
+            "moderately_recent",
+            "aging",
+            "old",
+            "very_old",
+        )
+    )
+    stale_count = (
+        status_counts["old"] + status_counts["very_old"]
+    )
 
     freshness_metrics = {
         "mean_freshness_score": (
@@ -322,14 +492,25 @@ def calculate_run_metrics(
                 sum(known_scores) / len(known_scores), 2
             ) if known_scores else None
         ),
+
         "freshness_coverage_pct": _percent(
-            known_timestamp_count, freshness_total
+            known_timestamp_count,
+            freshness_total,
         ),
+
         "recent_sources_pct": _percent(
-            recent_count, known_timestamp_count
+            recent_count,
+            known_timestamp_count,
         ),
+
+        "stale_evidence_ratio_pct": _percent(
+            stale_count,
+            classified_count,
+        ),
+
         "sources_with_known_timestamp": known_timestamp_count,
         "sources_evaluated": freshness_total,
+
         "unknown_sources": status_counts["unknown"],
         "recent_sources": status_counts["recent"],
         "moderately_recent_sources": status_counts[
@@ -338,11 +519,29 @@ def calculate_run_metrics(
         "aging_sources": status_counts["aging"],
         "old_sources": status_counts["old"],
         "very_old_sources": status_counts["very_old"],
+
+        "recent_sources_pct_of_classified": _percent(
+            status_counts["recent"], classified_count
+        ),
+        "moderately_recent_sources_pct": _percent(
+            status_counts["moderately_recent"], classified_count
+        ),
+        "aging_sources_pct": _percent(
+            status_counts["aging"], classified_count
+        ),
+        "old_sources_pct": _percent(
+            status_counts["old"], classified_count
+        ),
+        "very_old_sources_pct": _percent(
+            status_counts["very_old"], classified_count
+        ),
     }
 
-    # Citation validation
-    citations = _SOURCE_RE.findall(answer or "")
+    # --------------------------------------------------
+    # CITATION VALIDATION
+    # --------------------------------------------------
 
+    citations = _SOURCE_RE.findall(answer or "")
     retrieved_ranges = {}
 
     for row in provenance_rows:
@@ -398,19 +597,27 @@ def calculate_run_metrics(
         "citation_count": len(citations),
         "valid_citation_count": valid_citations,
         "invalid_citation_count": invalid_citations,
+
         "citation_provenance_precision_pct": _percent(
-            valid_citations, len(citations)
+            valid_citations,
+            len(citations),
         ),
+
         "retrieved_source_citation_coverage_pct": _percent(
-            len(cited_files), len(set(retrieved_chunk_paths))
+            len(cited_files),
+            len(set(retrieved_chunk_paths)),
         ),
+
         "citation_check": (
             "No source citations found"
             if not citations
-            else "All citations are fully contained in retrieved provenance"
+            else
+            "All citations are fully contained in retrieved provenance"
             if valid_citations == len(citations)
-            else "Some citations are missing or exceed retrieved provenance ranges"
+            else
+            "Some citations are missing or exceed retrieved provenance ranges"
         ),
+
         "quality_score": None,
         "quality_score_note": (
             "Requires human review or a labelled answer benchmark; "
@@ -418,9 +625,13 @@ def calculate_run_metrics(
         ),
     }
 
+    # --------------------------------------------------
+    # LATENCY METRICS
+    # --------------------------------------------------
+
     latency_metrics = {
         key: round(float(value), 4)
-        for key, value in (latency or {}).items()
+        for key, value in latency.items()
         if _finite_number(value)
     }
 
@@ -451,7 +662,6 @@ def record_execution(
     retrieval_mode: str | None = None,
     error_type: str | None = None,
 ) -> None:
-
     latency = (metrics or {}).get("latency", {})
 
     record = {
@@ -477,7 +687,6 @@ def record_human_review(
     grounded: bool,
     complete: bool,
 ) -> None:
-
     rating = max(1, min(5, int(quality_rating)))
 
     record = {
@@ -499,7 +708,6 @@ def record_human_review(
 # --------------------------------------------------
 
 def dashboard_summary() -> dict[str, Any]:
-
     with engine.connect() as connection:
         runs = connection.execute(
             select(evaluation_runs)
@@ -514,7 +722,11 @@ def dashboard_summary() -> dict[str, Any]:
         ).mappings().all()
 
     total = len(runs)
-    successes = sum(bool(row["success"]) for row in runs)
+
+    successes = sum(
+        bool(row["success"])
+        for row in runs
+    )
 
     durations = [
         float(row["elapsed_seconds"])
@@ -549,25 +761,34 @@ def dashboard_summary() -> dict[str, Any]:
 
     return {
         "runs_recorded": total,
+        "history_window_limit": 1000,
+        "history_window": "latest_1000_records",
+
         "success_rate_pct": _percent(successes, total),
         "failure_count": total - successes,
+
         "median_end_to_end_seconds": (
             round(median(durations), 3)
             if durations else None
         ),
+
         "p95_end_to_end_seconds": percentile(
             sorted_durations, 0.95
         ),
+
         "human_reviews": len(reviews),
+
         "mean_human_quality_rating": (
             round(
                 sum(valid_ratings) / len(valid_ratings), 2
             ) if valid_ratings else None
         ),
+
         "human_grounded_pct": _percent(
             sum(bool(row["grounded"]) for row in reviews),
             len(reviews),
         ),
+
         "human_complete_pct": _percent(
             sum(bool(row["complete"]) for row in reviews),
             len(reviews),

@@ -103,28 +103,37 @@ class FreshTrustState(TypedDict, total=False):
     task_type: str
 
 
-def _get_similarity_score(item):
+_SEMANTIC_EMBEDDING_MODES = {
+    "cloudflare_workers_ai_cache_enabled",
+    "cloudflare_workers_ai_uncached",
+}
+
+
+def _get_similarity_score(item, embedding_mode):
     """
-    Return a valid finite similarity score.
+    Return only a genuine embedding similarity score.
 
-    Prefer semantic_similarity, then fall back to legacy score fields.
-    Invalid or missing values are represented as 0.0.
+    Do not substitute RRF, BM25, lexical-fallback, or generic relevance
+    scores: those values are not directly comparable to cosine similarity.
+    Return None when the run or item has no valid semantic score.
     """
-    for key in ("semantic_similarity", "rrf_score", "relevance_score"):
-        value = item.get(key)
+    if embedding_mode not in _SEMANTIC_EMBEDDING_MODES:
+        return None
 
-        if value is None:
-            continue
+    value = item.get("semantic_similarity")
 
-        try:
-            score = float(value)
-        except (TypeError, ValueError, OverflowError):
-            continue
+    if value is None or isinstance(value, bool):
+        return None
 
-        if math.isfinite(score):
-            return round(score, 6)
+    try:
+        score = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
 
-    return 0.0
+    if not math.isfinite(score):
+        return None
+
+    return round(score, 6)
 
 
 def validate_node(state):
@@ -276,9 +285,16 @@ def rank_node(state):
 
     context_seconds = time.perf_counter() - context_start
 
+    # Keep the embedding mode alongside the timing data because
+    # evaluation.metrics uses it to distinguish real embedding scores
+    # from lexical fallback scores.
+    rank_metrics = metrics if isinstance(metrics, dict) else {}
+    embedding_mode = rank_metrics.get("embedding_mode")
+
     latency = {
         **state.get("latency", {}),
-        **metrics,
+        **rank_metrics,
+        "embedding_mode": embedding_mode,
         "context_refinement_seconds": context_seconds,
         # This measurement includes ranking and context refinement.
         "retrieval_ranking_seconds": time.perf_counter() - start,
@@ -299,7 +315,7 @@ def generate_node(state):
         state["question"],
         state["context"],
         task_type=task_type,
-        on_token=_TOKEN_CALLBACK.get(),
+        
     )
     _emit_progress(state, "generate", completed=True)
     return {
@@ -317,11 +333,13 @@ def format_node(state):
     _emit_progress(state, "format")
     ranked = state["ranked"]
 
+    embedding_mode = (state.get("latency") or {}).get("embedding_mode")
+
     provenance = [
         [
             item["path"],
             f"{item['start_line']}-{item['end_line']}",
-            _get_similarity_score(item),
+            _get_similarity_score(item, embedding_mode),
             item.get("commit_sha") or "unknown",
             (
                 f"https://github.com/{state['owner']}/"
@@ -377,7 +395,7 @@ def run_query(
     github_token="",
     top_k=5,
     progress_callback=None,
-    token_callback=None,
+    
 ):
     pipeline_start = time.perf_counter()
 
@@ -390,7 +408,7 @@ def run_query(
     }
 
     progress_token = _PROGRESS_CALLBACK.set(progress_callback)
-    token_context_token = _TOKEN_CALLBACK.set(token_callback)
+    
 
     try:
         with encrypted_request_secret(
@@ -399,7 +417,7 @@ def run_query(
             result = asyncio.run(_GRAPH.ainvoke(state))
 
     finally:
-        _TOKEN_CALLBACK.reset(token_context_token)
+       
         _PROGRESS_CALLBACK.reset(progress_token)
 
     result["latency"]["total_seconds"] = (
