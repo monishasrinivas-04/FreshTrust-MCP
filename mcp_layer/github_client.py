@@ -1814,19 +1814,33 @@ def _retrieve_public_git_cli_sync(
                 if not resolved_path.is_file():
                     continue
 
-                with resolved_path.open(
-                    "r",
-                    encoding="utf-8",
-                    errors="replace",
-                ) as source_file:
-                    limit = MAX_MANIFEST_BYTES if manifests_only else settings.max_file_chars
-                    content = source_file.read(
-                        limit + 1 if manifests_only else limit
-                    )
-                if manifests_only and len(content) > limit:
-                    _not_retrieved(unretrieved, path, "Manifest exceeds the size limit.")
-                    continue
-                content = content.strip()
+                limit = (
+                    MAX_MANIFEST_BYTES
+                    if manifests_only
+                    else settings.max_file_chars
+                )
+
+                if manifests_only:
+                    with resolved_path.open("rb") as source_file:
+                        raw_content = source_file.read(limit + 1)
+
+                    if len(raw_content) > limit:
+                        _not_retrieved(
+                            unretrieved,
+                            path,
+                            "Manifest exceeds the size limit.",
+                        )
+                        continue
+
+                    content = raw_content.decode("utf-8", errors="replace").strip()
+
+                else:
+                    with resolved_path.open(
+                        "r",
+                        encoding="utf-8",
+                        errors="replace",
+                    ) as source_file:
+                        content = source_file.read(limit).strip()
             except (OSError, RuntimeError, ValueError):
                 if manifests_only:
                     _not_retrieved(unretrieved, path, "Manifest could not be read.")
@@ -1894,6 +1908,11 @@ def _retrieve_public_sync(
     )
 
     tree = tree_payload.get("tree", [])
+    if tree_payload.get("truncated") and not manifests_only:
+        raise RuntimeError(
+            "GitHub returned a truncated repository tree. "
+            "Using the Git CLI fallback to retrieve a complete file listing."
+        )
 
     if not isinstance(tree, list):
         raise RuntimeError("GitHub returned an invalid repository tree.")
@@ -2103,7 +2122,19 @@ def _retrieve_public_sync(
 
         url = f"{raw_root}/{encoded_path}"
 
-        content = _github_raw_text(url)
+        try:
+            content = _github_raw_text(
+                url,
+                raise_on_404=True,
+            )
+        except FileNotFoundError:
+            _not_retrieved(
+                unretrieved,
+                path,
+                "Source file was not found in the repository.",
+            )
+            return None
+
         content = (content[:settings.max_file_chars] or "").strip()
 
         if not content:
